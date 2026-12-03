@@ -119,18 +119,192 @@ function trimBlockEdges(root: DocumentFragment): void {
 /**
  * 知乎的引用块只装行内内容；块内多个 <p> 会被它拆成带段间距的多段。
  * 定理卡片的「标题 + 正文」正好是这种结构，合并成单段、用 <br> 换行才紧凑。
+ *
+ * 调用前列表已压成段落、图片已切到引用块之外，所以这里不该再出现别的块级子元素。
  */
 function compactQuotes(root: DocumentFragment): void {
   for (const quote of Array.from(root.querySelectorAll('blockquote'))) {
-    const paragraphs = Array.from(quote.children);
-    if (!paragraphs.length || !paragraphs.every((el) => el.tagName === 'P')) continue;
-    if (paragraphs.some((p) => p.querySelector('p,div,section,ul,ol,blockquote,pre,table,h1,h2,h3,h4,h5,h6'))) continue;
+    const blocks = Array.from(quote.children);
+    if (!blocks.length) continue;
+    // 已经合并成「文本 + <br>」的纯行内结构，不必再动。
+    if (Array.from(quote.childNodes).some((node) => node.nodeType === Node.TEXT_NODE
+      && (node.textContent ?? '').trim())) continue;
+    if (blocks.some((el) => !/^(P|DIV|SECTION)$/.test(el.tagName))) continue;
+    // 行间公式必须独占一行，和文字挤进同一个 <br> 段会被知乎重新拆开。
+    if (blocks.some((el) => el.querySelector('img[eeimg="2"]'))) continue;
+    if (blocks.some((el) => el.querySelector('p,div,section,ul,ol,blockquote,pre,table,h1,h2,h3,h4,h5,h6'))) continue;
     const content = document.createDocumentFragment();
-    for (const [index, paragraph] of paragraphs.entries()) {
+    for (const [index, block] of blocks.entries()) {
       if (index) content.append(document.createElement('br'));
-      content.append(...Array.from(paragraph.childNodes));
+      content.append(...Array.from(block.childNodes));
     }
     quote.replaceChildren(content);
+  }
+}
+
+/** 引用块里知乎装不下的块：图片（公式图片除外）、代码块、表格。 */
+const QUOTE_BREAKING = 'img:not([eeimg]),svg,video,audio,pre,table';
+
+const LIST_INDENT = '\u3000\u3000';
+const LIST_WRAPPER = /^(P|DIV|SECTION)$/;
+
+/**
+ * 把一个列表摊成「每项一行」的节点序列。
+ * 引用块里的列表只能这样写：知乎会把块内的 <ol>/<ul> 整个提到引用块外面。
+ */
+function listToLines(list: Element, depth = 0): Node[][] {
+  const ordered = list.tagName === 'OL';
+  let counter = Number(list.getAttribute('start') ?? 1);
+  if (!Number.isFinite(counter) || counter < 1) counter = 1;
+  const lines: Node[][] = [];
+
+  for (const item of Array.from(list.children)) {
+    if (item.tagName !== 'LI') continue;
+    const own: Node[][] = [];
+    const nested: Element[] = [];
+    let inline: Node[] = [];
+    const pushInline = () => {
+      const hasContent = inline.some((node) => node.nodeType === Node.ELEMENT_NODE
+        || !!(node.textContent ?? '').trim());
+      if (hasContent) own.push(inline);
+      inline = [];
+    };
+
+    for (const child of Array.from(item.childNodes)) {
+      const el = child.nodeType === Node.ELEMENT_NODE ? (child as Element) : null;
+      if (el && (el.tagName === 'OL' || el.tagName === 'UL')) {
+        pushInline();
+        nested.push(el);
+        continue;
+      }
+      if (el && LIST_WRAPPER.test(el.tagName)) {
+        pushInline();
+        // 段落只是列表项的包装；里面若还嵌着子列表，继续往下拆。
+        for (const node of Array.from(el.childNodes)) {
+          if (node.nodeType === Node.ELEMENT_NODE && /^(OL|UL)$/.test((node as Element).tagName)) {
+            nested.push(node as Element);
+          } else {
+            inline.push(node);
+          }
+        }
+        pushInline();
+        continue;
+      }
+      inline.push(child);
+    }
+    pushInline();
+
+    // 编号可能已被写成行内 span，避免和这里的文本编号重复。
+    for (const line of own) {
+      for (const node of line) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        for (const stray of Array.from((node as Element).querySelectorAll('span[data-enumerate-label]'))) {
+          stray.remove();
+        }
+      }
+    }
+
+    if (own.length) {
+      own[0]!.unshift(document.createTextNode((ordered ? String(counter) + '.' : '·') + ' '));
+      counter += 1;
+      lines.push(...own);
+    } else if (ordered) {
+      lines.push([document.createTextNode(String(counter) + '.')]);
+      counter += 1;
+    }
+    for (const sub of nested) {
+      const indent = document.createTextNode(LIST_INDENT.repeat(depth + 1));
+      for (const line of listToLines(sub, depth + 1)) lines.push([indent.cloneNode(true), ...line]);
+    }
+  }
+  return lines;
+}
+
+/**
+ * 引用块里剩下的列表（Markdown 原生 `1.`、`-`，或没有编号标签的列表）。
+ * 编号文本化、整块压成一个段落、项间用 <br> 换行，嵌套项用全角空格缩进。
+ */
+function demoteListsInQuotes(root: DocumentFragment): void {
+  for (const quote of Array.from(root.querySelectorAll('blockquote'))) {
+    for (const list of Array.from(quote.querySelectorAll('ol,ul'))) {
+      if (!list.parentNode) continue;
+      const lines = listToLines(list);
+      if (!lines.length) {
+        list.remove();
+        continue;
+      }
+      const paragraph = document.createElement('p');
+      lines.forEach((nodes, index) => {
+        if (index) paragraph.append(document.createElement('br'));
+        paragraph.append(...nodes);
+      });
+      list.replaceWith(paragraph);
+    }
+  }
+}
+
+/** 整个块就只有媒体、没有文字时才需要切开。 */
+function isMediaBlock(el: Element): boolean {
+  if ((el.textContent ?? '').trim()) return false;
+  return el.matches(QUOTE_BREAKING) || !!el.querySelector(QUOTE_BREAKING);
+}
+
+/**
+ * 知乎的引用块里一旦出现图片，编辑器会把图片连同它后面的内容一起提出引用块，
+ * 卡片就被拦腰截断。图片没法压成文字，只能在图的位置把引用块切开：
+ * 图前一段引用、图独立成段、图后一段再引用——顺序不变，也还看得出属于同一张卡片。
+ */
+function splitQuotesAroundMedia(root: DocumentFragment): void {
+  for (const quote of Array.from(root.querySelectorAll('blockquote'))) {
+    if (!quote.parentNode || !quote.querySelector(QUOTE_BREAKING)) continue;
+
+    // 图和文字挤在同一个段落里时先拆开，让「含媒体的块」里只剩媒体。
+    for (const holder of Array.from(quote.querySelectorAll('p,div,section'))) {
+      if (!quote.contains(holder)) continue;
+      const media = Array.from(holder.querySelectorAll(QUOTE_BREAKING));
+      if (!media.length) continue;
+      const alreadyAlone = media.length === 1 && media[0] === holder.firstElementChild
+        && holder.children.length === 1 && !(holder.textContent ?? '').trim();
+      if (alreadyAlone) continue;
+      for (const node of media) {
+        const paragraph = document.createElement('p');
+        node.replaceWith(paragraph);
+        paragraph.append(node);
+        holder.after(paragraph);
+      }
+    }
+
+    const fragment = document.createDocumentFragment();
+    let buffer: Node[] = [];
+    const flush = () => {
+      const visible = buffer.some((node) => node.nodeType === Node.ELEMENT_NODE
+        ? hasVisibleContent(node as Element) : !!(node.textContent ?? '').trim());
+      if (visible) {
+        // 用 cloneNode(false) 复制标签与属性，切出来的每一段都还带着「这是同一张卡片」的信息。
+        const part = quote.cloneNode(false) as Element;
+        part.replaceChildren(...buffer);
+        fragment.append(part);
+      }
+      buffer = [];
+    };
+    for (const child of Array.from(quote.childNodes)) {
+      const el = child.nodeType === Node.ELEMENT_NODE ? (child as Element) : null;
+      if (!el || !isMediaBlock(el)) {
+        buffer.push(child);
+        continue;
+      }
+      flush();
+      // 裸露在块级位置的图片会被并进相邻段落，包一层 <p> 交给知乎更稳。
+      if (/^(IMG|SVG|VIDEO|AUDIO)$/.test(el.tagName)) {
+        const paragraph = document.createElement('p');
+        paragraph.append(el);
+        fragment.append(paragraph);
+      } else {
+        fragment.append(el);
+      }
+    }
+    flush();
+    quote.replaceWith(fragment);
   }
 }
 
@@ -220,6 +394,9 @@ export function tidyZhihuMarkup(html: string): string {
   const root = template.content;
   flattenContainers(root);
   unwrapParagraphsInItems(root);
+  // 顺序要紧：先把列表摊平、把图切到引用块外，再合并段落；否则含列表或图的卡片整块都会跳过合并。
+  demoteListsInQuotes(root);
+  splitQuotesAroundMedia(root);
   compactQuotes(root);
   pruneEmptyInline(root);
   // 删掉空壳后会留下相邻的文本节点，先合并，否则行首空白会藏在第二段里。

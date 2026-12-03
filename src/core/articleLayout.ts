@@ -301,14 +301,17 @@ export function layoutEnumerations(html: string, mode: EnumerationMode): string 
     if (!labels.length || labels.some((label) => !label)) continue;
     const first = Number(labels[0]?.dataset.enumerateNative);
     const explicit = labels.some((label) => !label?.dataset.enumerateNative) || (mode !== 'preview' && first !== 1);
-    if (!explicit) {
+    // 知乎的引用块只容得下行内内容：块里出现 <ol>/<ul> 时，编辑器会把整个列表提到引用块之外，
+    // 定义/定理卡片的正文因此被拦腰截断。所以引用块内的列表不论编号是否自定义，都必须写成文本行。
+    const quoted = mode === 'zhihu' && !!list.closest('blockquote');
+    if (!explicit && !quoted) {
       if (first !== 1) list.start = first;
       for (const label of labels) label?.remove();
       continue;
     }
     if (mode === 'zhihu') {
       // 知乎编辑器会丢掉 ol 的 type/start 与全部行内 style（实测：`ol[type=i]` 会变成 1. 2.），
-      // 所以自定义编号只能用文本表达：整块压成一段，每项一行、行内用 <br> 分隔，嵌套项用全角空格缩进。
+      // 所以编号只能用文本表达：整块压成一段，每项一行、行内用 <br> 分隔，嵌套项用全角空格缩进。
       flattenListToLines(list, labels);
       continue;
     }
