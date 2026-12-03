@@ -258,7 +258,9 @@ function splitQuotesAroundMedia(root: DocumentFragment): void {
   for (const quote of Array.from(root.querySelectorAll('blockquote'))) {
     if (!quote.parentNode || !quote.querySelector(QUOTE_BREAKING)) continue;
 
-    // 图和文字挤在同一个段落里时先拆开，让「含媒体的块」里只剩媒体。
+    // 图和文字挤在同一个段落里时按出现顺序切开：文字段、图片段、文字段……
+    // 若把图统一挪到段落末尾，「即下图交换：〈图〉且〈后续条件〉」里的图就会跑到
+    // 后续文字之后，插图位置错一位。
     for (const holder of Array.from(quote.querySelectorAll('p,div,section'))) {
       if (!quote.contains(holder)) continue;
       const media = Array.from(holder.querySelectorAll(QUOTE_BREAKING));
@@ -266,12 +268,26 @@ function splitQuotesAroundMedia(root: DocumentFragment): void {
       const alreadyAlone = media.length === 1 && media[0] === holder.firstElementChild
         && holder.children.length === 1 && !(holder.textContent ?? '').trim();
       if (alreadyAlone) continue;
-      for (const node of media) {
-        const paragraph = document.createElement('p');
-        node.replaceWith(paragraph);
-        paragraph.append(node);
-        holder.after(paragraph);
+      const segments: Node[][] = [[]];
+      for (const child of Array.from(holder.childNodes)) {
+        const el = child.nodeType === Node.ELEMENT_NODE ? (child as Element) : null;
+        if (el && (el.matches(QUOTE_BREAKING) || el.querySelector(QUOTE_BREAKING))) {
+          segments.push([child]);
+          segments.push([]);
+        } else {
+          segments[segments.length - 1]!.push(child);
+        }
       }
+      const parts: HTMLElement[] = [];
+      for (const nodes of segments) {
+        const hasContent = nodes.some((node) => node.nodeType === Node.ELEMENT_NODE
+          || !!(node.textContent ?? '').trim());
+        if (!hasContent) continue;
+        const paragraph = document.createElement('p');
+        paragraph.append(...nodes);
+        parts.push(paragraph);
+      }
+      holder.replaceWith(...parts);
     }
 
     const fragment = document.createDocumentFragment();
