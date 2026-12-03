@@ -48,6 +48,108 @@ md.renderer.rules.display_math = (tokens, index, _options, _env, renderer) => {
   return '<p' + renderer.renderAttrs(token) + '>' + token.content + '</p>\n';
 };
 
+/**
+ * 行间公式夹在正文行中时（例如「能量 $$E=mc^2$$ 与质量有关」），默认会生成
+ * `<p>能量 <section>…</section> 与质量有关</p>`：`<p>` 里嵌块级 `<section>` 是非法结构，
+ * 微信和知乎解析器会各自补救，导致多出空行或段落被拆散。
+ * 这里在行内解析之前把段落拆成「前文 / 公式块 / 后文」三段，让公式独立成块。
+ */
+md.core.ruler.before('inline', 'split_inline_display_math', (state) => {
+  const display = state.env.displayMathPlaceholders as Set<string> | undefined;
+  if (!display?.size) return;
+  const output: typeof state.tokens = [];
+  let split = false;
+  for (let i = 0; i < state.tokens.length; i++) {
+    const open = state.tokens[i]!;
+    const inline = state.tokens[i + 1];
+    const close = state.tokens[i + 2];
+    if (open.type !== 'paragraph_open' || open.level !== 0
+      || inline?.type !== 'inline' || close?.type !== 'paragraph_close') {
+      output.push(open);
+      continue;
+    }
+    const parts: Array<{ text?: string; math?: string }> = [];
+    let cursor = 0;
+    for (const match of inline.content.matchAll(/@@MATH(\d+)@@/g)) {
+      if (!display.has(match[0])) continue;
+      if (match.index > cursor) parts.push({ text: inline.content.slice(cursor, match.index) });
+      parts.push({ math: match[0] });
+      cursor = match.index + match[0].length;
+    }
+    if (!parts.length) {
+      output.push(open);
+      continue;
+    }
+    if (cursor < inline.content.length) parts.push({ text: inline.content.slice(cursor) });
+    for (const part of parts) {
+      if (part.text !== undefined) {
+        if (!part.text.trim()) continue;
+        const paragraph = new state.Token('paragraph_open', 'p', 1);
+        paragraph.block = true;
+        paragraph.map = open.map;
+        const text = new state.Token('inline', '', 0);
+        text.content = part.text.trim();
+        text.map = inline.map;
+        text.level = 1;
+        text.children = [];
+        const paragraphEnd = new state.Token('paragraph_close', 'p', -1);
+        paragraphEnd.block = true;
+        output.push(paragraph, text, paragraphEnd);
+      } else if (part.math) {
+        const math = new state.Token('display_math', 'p', 0);
+        math.block = true;
+        math.content = part.math;
+        math.map = inline.map;
+        output.push(math);
+      }
+    }
+    split = true;
+    i += 2;
+  }
+  if (split) state.tokens = output;
+});
+
+/**
+ * 中文段落里的换行不该变成空格。
+ * Markdown 的软换行默认输出一个空白，HTML 里会显示成「中文 中文」这样的空隙；
+ * 知乎与公众号都会把它当成正文里的真实空格。这里只在两侧涉及中日韩文字时去掉它。
+ */
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const MATH_PLACEHOLDER_ONLY = /@@MATH\d+@@/g;
+
+function edgeChar(children: Array<{ type: string; content: string }>, from: number, step: -1 | 1): string | null {
+  for (let i = from; i >= 0 && i < children.length; i += step) {
+    const token = children[i];
+    if (!token) return null;
+    if (token.type === 'softbreak' || token.type === 'hardbreak') return null;
+    if (token.type !== 'text') return null;
+    const text = token.content.replace(MATH_PLACEHOLDER_ONLY, '');
+    const trimmed = step === -1 ? text.trimEnd() : text.trimStart();
+    if (!trimmed) continue;
+    const chars = Array.from(trimmed);
+    return step === -1 ? chars[chars.length - 1]! : chars[0]!;
+  }
+  return null;
+}
+
+md.core.ruler.after('inline', 'cjk_softbreak', (state) => {
+  for (const token of state.tokens) {
+    const children = token.children;
+    if (token.type !== 'inline' || !children) continue;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      if (child.type !== 'softbreak') continue;
+      const before = edgeChar(children, i - 1, -1);
+      const after = edgeChar(children, i + 1, 1);
+      if (!before || !after) continue;
+      if (!CJK_CHAR.test(before) && !CJK_CHAR.test(after)) continue;
+      child.type = 'text';
+      child.content = '';
+      child.markup = '';
+    }
+  }
+});
+
 md.block.ruler.before('reference', 'article_footnote_definition', (state, line, end, silent) => {
   if (state.sCount[line]! - state.blkIndent >= 4) return false;
   const content = state.src.slice(state.bMarks[line]! + state.tShift[line]!, state.eMarks[line]!);

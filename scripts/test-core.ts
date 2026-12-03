@@ -1,13 +1,14 @@
 /**
  * 核心回归测试：node_modules/.bin/tsx scripts/test-core.ts
  */
-import { extractMath } from '../src/core/mathExtract';
+import { displayMathPlaceholders, extractMath } from '../src/core/mathExtract';
 import { latexToMarkdown } from '../src/core/latex';
 import { md, renderMarkdownWithSourceLines } from '../src/core/markdown';
 import { sourceLocation } from '../src/core/sourceLocation';
 import { findText, formatSelection, insertFootnote, replaceAllText } from '../src/core/editorTools';
 import { parseTikzDiagram } from '../src/core/tikzcd';
-import { normalizeZhihuTex, zhihuEquationImg, zhihuEquationText } from '../src/core/exporters';
+import { normalizeZhihuTex, zhihuEquationImg, zhihuEquationText, diagramFilename, diagramPlaceholder } from '../src/core/exporters';
+import { enumerationScheme } from '../src/core/articleLayout';
 import { buildThemeFromVisualConfig, validateTheme, BUILTIN_THEMES } from '../src/core/themes';
 
 let failed = 0;
@@ -36,6 +37,32 @@ console.log('\n[知乎公式]');
   check('仅替换完整命令，保留多行对齐与 Markdown 行间定界符',
     zhihuEquationText(normalizeZhihuTex(aligned), true)
     === String.raw`$$\begin{aligned}x&:=1\\\coloneqqSymbol&=2\end{aligned}$$`);
+  check('其余 mathtools 定界命令同样换成等价符号',
+    normalizeZhihuTex(String.raw`a\eqqcolon b`) === 'a=: b'
+    && normalizeZhihuTex(String.raw`c\coloneq d`) === 'c:= d');
+  check('知乎会报错的字体、颜色与证毕命令换成等价写法',
+    normalizeZhihuTex(String.raw`\mathds{1}`) === String.raw`\mathbb{1}`
+    && normalizeZhihuTex(String.raw`\textcolor{red}{x}`) === String.raw`{\color{red}x}`
+    && normalizeZhihuTex(String.raw`a\qed`) === String.raw`a\square`);
+  check('\\intertext 退化成独占一行的 \\text',
+    normalizeZhihuTex(String.raw`a\\\intertext{其中}b`) === String.raw`a\\\text{其中}\\b`
+    && normalizeZhihuTex(String.raw`a\\\shortintertext{其中}b`) === String.raw`a\\\text{其中}\\b`);
+}
+
+console.log('\n[知乎结构]');
+{
+  const roman = enumerationScheme(['(i)', '(ii)', '(iii)']);
+  check('(i)(ii) 映射为原生罗马编号', roman?.type === 'i' && roman.start === 1);
+  const alph = enumerationScheme(['(a)', '(b)']);
+  check('(a)(b) 映射为原生字母编号', alph?.type === 'a' && alph.start === 1);
+  const arabic = enumerationScheme(['3.', '4.']);
+  check('起始不为 1 的阿拉伯编号保留 start', arabic?.type === '1' && arabic.start === 3);
+  check('无法连续解释的标签不强行映射', enumerationScheme(['步骤 1', '备注']) === null);
+  check('交换图文件名按出现顺序编号', diagramFilename('1') === 'tikzcd-1.png' && diagramFilename('3') === 'tikzcd-3.png');
+  // 知乎拒收 base64 图片（实测提示「图片导入失败」），剪贴板里只能是纯文本占位行。
+  check('知乎占位行只给文件名、不含 data URI',
+    diagramPlaceholder('2') === '【交换图 2 ｜ 在此粘贴 tikzcd-2.png 后删除本行】'
+    && !/data:|base64/i.test(diagramPlaceholder('2')));
 }
 
 console.log('\n[mathExtract]');
@@ -59,6 +86,77 @@ console.log('\n[mathExtract]');
 }
 
 console.log('\n[LaTeX → Markdown]');
+{
+  const source = String.raw`\begin{proposition}
+设 $u\ne 0$。下列条件等价：
+\begin{compactenum}[(1)]
+  \item 甲。\label{itm:first}
+  \item 乙。
+\end{compactenum}
+见条目 \ref{itm:first}。
+\end{proposition}`;
+  const result = latexToMarkdown(source);
+  const html = md.render(result.markdown);
+  check('定理中的 compactenum 导出为列表并保留编号与引用',
+    !html.includes('compactenum') && html.includes('<ol>')
+    && html.includes('data-enumerate-label="(1)"') && html.includes('data-enumerate-label="(2)"')
+    && /见条目 <a href="#latex-ref-\d+">1<\/a>/.test(html));
+}
+{
+  const money = extractMath(String.raw`单价 \$5，共$x$元，另见 \$10 与 $\alpha$。`);
+  check('转义的 \\$ 不开启行内公式',
+    money.segs.length === 2 && money.segs.map((segment) => segment.tex).join('|') === 'x|\\alpha',
+    money.segs.map((segment) => segment.tex).join('|'));
+  check('被转义的美元符号原样保留', money.text.includes('\\$5') && money.text.includes('\\$10'));
+}
+{
+  const source = extractMath('能量 $$E=mc^2$$ 与质量有关。');
+  const html = md.render(source.text, { displayMathPlaceholders: displayMathPlaceholders(source.segs) });
+  check('行内出现的行间公式拆成独立块',
+    /<p[^>]*>能量<\/p>\s*<p[^>]*>@@MATH0@@<\/p>\s*<p[^>]*>与质量有关。<\/p>/.test(html), html);
+  const list = extractMath('- 项目 $$x$$ 说明');
+  const listHtml = md.render(list.text, { displayMathPlaceholders: displayMathPlaceholders(list.segs) });
+  check('列表内的行间公式不破坏列表结构', /<ul>\s*<li>项目 @@MATH0@@ 说明<\/li>\s*<\/ul>/.test(listHtml), listHtml);
+}
+{
+  const source = String.raw`见 \cite{knuth}、\cite[p.~3]{aluffi} 与 \upcite{knuth}。
+\begin{thebibliography}{9}
+\bibitem{knuth} D. Knuth, \emph{The TeXbook}, 1984.
+\bibitem[Al09]{aluffi} P. Aluffi, \emph{Algebra: Chapter 0}, 2009.
+\end{thebibliography}`;
+  const result = latexToMarkdown(source);
+  const html = md.render(result.markdown);
+  check('thebibliography 转成编号清单并保留条目正文',
+    !html.includes('thebibliography') && !html.includes('\\bibitem') && html.includes('<ol>')
+      && html.includes('<em>The TeXbook<\/em>') && html.includes('<strong>参考文献<\/strong>'), html);
+  check('\\cite 输出可跳转的编号，\\upcite 输出上标',
+    /href="#latex-ref-bib-1">1<\/a>/.test(html) && html.includes('#latex-ref-bib-2">Al09</a>')
+      && /<sup>\[/.test(html) && html.includes('p. 3'), html);
+  check('每条文末文献都有对应锚点',
+    [...html.matchAll(/href="#(latex-ref-bib-[^"]+)"/g)].every((m) => html.includes('id="' + m[1] + '"')), html);
+  const missing = latexToMarkdown(String.raw`见\cite{none}。
+\begin{thebibliography}{9}
+\bibitem{knuth} D. Knuth, \emph{The TeXbook}, 1984.
+\end{thebibliography}`);
+  check('缺失的文献条目给出警告', missing.warnings.some((warning) => warning.includes('文献条目不存在')));
+  const noList = latexToMarkdown(String.raw`见\cite{abc}。`);
+  check('没有文献表时保留文献标签并提示',
+    noList.markdown.includes('[abc]') && noList.warnings.some((warning) => warning.includes('thebibliography')));
+}
+{
+  const source = String.raw`\begin{center}
+\includegraphics[width=0.6\textwidth]{figs/plot.png}
+\end{center}
+\captionof{figure}{损失曲线}`;
+  const result = latexToMarkdown(source);
+  const html = md.render(result.markdown);
+  check('figure 之外的 includegraphics 转成按比例缩放的图片',
+    /<img src="figs\/plot\.png"[^>]*width:60%/.test(html), html);
+  check('\\captionof 转成粗体图注', html.includes('<strong>损失曲线</strong>'), html);
+  check('绝对长度与 PDF 图片的处理',
+    /width:8cm/.test(latexToMarkdown(String.raw`\includegraphics[width=8cm]{a.png}`).markdown)
+      && latexToMarkdown(String.raw`\includegraphics{a.pdf}`).warnings.some((warning) => warning.includes('PDF')));
+}
 {
   const aligned = String.raw`\begin{aligned}
 a &= b+c \\
@@ -314,7 +412,14 @@ console.log('\n[编辑工具]');
   const noteSource = '正文'.slice(0, note.start) + note.text;
   const html = md.render(noteSource);
   check('Markdown 脚注分配独立编号，文末保留跨行内容',
-    note.text.startsWith('[^2]') && html.includes('href="#latex-ref-footnote-1"') && html.includes('第二条\n续行'));
+    note.text.startsWith('[^2]') && html.includes('href="#latex-ref-footnote-1"') && html.includes('第二条续行'));
+  check('中文软换行不产生空格，英文软换行保留空格',
+    md.render('中文第一行\n中文第二行').includes('中文第一行中文第二行')
+    && !md.render('中文第一行\n中文第二行').includes('中文第一行 中文第二行')
+    && /English\s+words/.test(md.render('English\nwords')));
+  check('中文与行内公式之间的换行同样不产生空格',
+    md.render('见 $x$\n可得').includes('见 $x$可得')
+    && !md.render('见 $x$\n可得').includes('$x$\n可得'));
   const latex = md.render(latexToMarkdown(String.raw`句子\footnote{见 \textbf{论文}。}。`).markdown);
   check('LaTeX 脚注保留文末来源和原有内联格式',
     latex.includes('href="#latex-ref-footnote-1"') && latex.includes('见 <strong>论文</strong>。'));

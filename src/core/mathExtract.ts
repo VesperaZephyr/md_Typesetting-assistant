@@ -32,6 +32,16 @@ function envEndTag(env: string): string {
   return '\\end{' + env + '}';
 }
 
+/**
+ * 判断 index 处的字符是否被反斜线转义：数它前面连续反斜线的个数，奇数才是转义。
+ * LaTeX 文本里的 `\$`（美元符号）与 `\\$`（换行后开始公式）语义不同，必须区分。
+ */
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
 export function extractMath(src: string): { text: string; segs: MathSeg[] } {
   const segs: MathSeg[] = [];
   let out = '';
@@ -91,7 +101,7 @@ export function extractMath(src: string): { text: string; segs: MathSeg[] } {
     }
 
     // ---- $$...$$ 行间公式 ---------------------------------------------
-    if (ch === '$' && src[i + 1] === '$') {
+    if (ch === '$' && src[i + 1] === '$' && !isEscaped(src, i)) {
       const end = src.indexOf('$$', i + 2);
       if (end > 0 && end > i + 2) {
         addSeg(src.slice(i + 2, end).trim(), true, src.slice(i, end + 2));
@@ -101,7 +111,9 @@ export function extractMath(src: string): { text: string; segs: MathSeg[] } {
     }
 
     // ---- $...$ 行内公式 ------------------------------------------------
-    if (ch === '$' && src[i + 1] !== '$') {
+    // 被反斜线转义的 `\$` 是字面美元符号，不能开启公式：否则「单价 \$5，共$x$元」
+    // 会被吞成一段 "5，共" 的公式。
+    if (ch === '$' && src[i + 1] !== '$' && !isEscaped(src, i)) {
       const next = src[i + 1];
       if (next && !/\s/.test(next)) {
         let j = i + 1;

@@ -43,13 +43,19 @@ function cacheKey(tex: string, display: boolean, preamble: string): string {
   return (display ? 'D' : 'I') + '|' + preamble + '|' + tex;
 }
 
+/** MathJax v3 没有 dsfont，\mathds 会渲染成红色报错；按 LaTeX 语义退到 \mathbb。 */
+const COMPAT_MACROS: Array<{ test: RegExp; define: string }> = [
+  { test: /\\mathds\b/, define: '\\newcommand{\\mathds}[1]{\\mathbb{#1}}' },
+];
+
 /** 渲染单个公式为自包含 <svg> 字符串（MathJax 原生 ex 单位）。 */
 export function renderTexToSvg(tex: string, display: boolean, mathPreamble = ''): string {
   const key = cacheKey(tex, display, mathPreamble);
   const cached = SVG_CACHE.get(key);
   if (cached) return cached;
   initMathJax();
-  const source = mathPreamble ? mathPreamble + '\n' + tex : tex;
+  const shim = COMPAT_MACROS.filter((macro) => macro.test.test(tex)).map((macro) => macro.define).join('\n');
+  const source = [shim, mathPreamble, tex].filter(Boolean).join('\n');
   let node: HTMLElement | null = null;
   try {
     node = mjDoc!.convert(source, { display }) as HTMLElement | null;

@@ -10,6 +10,7 @@ import { richCopy, textCopy } from './core/clipboard';
 import { diagramFilename, wechatClipboardHtml, zhihuClipboardHtml } from './core/exporters';
 import { findText, formatSelection, insertFootnote, replaceAllText, type TextEdit, type TextFormat, type TextMatch } from './core/editorTools';
 import { svgToPng } from './core/mathRender';
+import { createZip, dataUrlBytes, type ZipEntry } from './core/zip';
 import { sourceLocation, sourceSyncMap, type SourceLocation } from './core/sourceLocation';
 import { createEditorScroll } from './core/editorScroll';
 import { SAMPLE_DOC } from './sample';
@@ -206,6 +207,7 @@ app.innerHTML = `
         <button data-act="open">打开 .md / .tex 文件…</button>
         <button data-act="saveSource">保存源文件</button>
         <button data-act="downloadHtml">下载 HTML</button>
+        <button data-act="saveDiagrams">下载交换图 ZIP</button>
         <button data-act="loadSample">载入示例</button>
         <button data-act="clear" class="danger">清空</button>
       </div>
@@ -523,6 +525,7 @@ const themeSel = $<HTMLSelectElement>('#theme');
 const copyBtn = $<HTMLButtonElement>('#copyBtn');
 const statsEl = $<HTMLElement>('#stats');
 const warnBtn = $<HTMLButtonElement>('#warnBtn');
+const warnModal = $('#warnModal');
 const copyPlainBtn = $<HTMLButtonElement>('#copyPlainBtn');
 const fileInput = $<HTMLInputElement>('#fileInput');
 const inputHint = $<HTMLElement>('#inputHint');
@@ -834,7 +837,8 @@ window.addEventListener('message', (ev) => {
 
 async function saveDiagramPng(svg: string, id: string) {
   try {
-    const png = await svgToPng(svg);
+    // 知乎/公众号都按位图像素显示，3 倍导出以免糊。
+    const png = await svgToPng(svg, 3);
     const link = document.createElement('a');
     link.href = png.dataUrl;
     link.download = diagramFilename(id);
@@ -851,12 +855,39 @@ async function copyDiagramPng(svg: string) {
       return;
     }
     // 在点击激活仍有效时发起写入，延迟生成图片数据。
-    const png = svgToPng(svg).then(async ({ dataUrl }) => (await fetch(dataUrl)).blob());
+    const png = svgToPng(svg, 3).then(async ({ dataUrl }) => (await fetch(dataUrl)).blob());
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
     flash(statsEl, '已复制 PNG，请在知乎插图位置粘贴');
   } catch {
     flash(statsEl, '复制 PNG 失败，请下载上传');
   }
+}
+
+/** 把当前文章里的全部交换图打成一个 zip，省去逐张下载。 */
+async function saveAllDiagrams() {
+  const result = lastResult && resultRevision === conversionRevision ? lastResult : null;
+  if (!result || !result.diagramSvgs.size) {
+    flash(statsEl, '本文没有交换图');
+    return;
+  }
+  const entries: ZipEntry[] = [];
+  for (const [id, svg] of result.diagramSvgs) {
+    try {
+      const png = await svgToPng(svg, 3);
+      entries.push({ name: diagramFilename(id), data: dataUrlBytes(png.dataUrl) });
+    } catch { /* 单张失败不影响其余图片 */ }
+  }
+  if (!entries.length) {
+    flash(statsEl, '交换图打包失败');
+    return;
+  }
+  const url = URL.createObjectURL(createZip(entries));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName('zip').replace(/\.zip$/, '') + '-交换图.zip';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  flash(statsEl, '已打包 ' + entries.length + ' 张交换图');
 }
 
 preview.addEventListener('load', () => {
@@ -1399,7 +1430,7 @@ copyBtn.addEventListener('click', async () => {
     flash(copyBtn, '复制失败 ✕');
   } else {
     const hasZhihuDiagrams = state.platform === 'zhihu' && !plain && result.diagramSvgs.size > 0;
-    flash(copyBtn, hasZhihuDiagrams ? '已复制正文，交换图请单独粘贴' : '已复制，去目标编辑器粘贴 ✓');
+    flash(copyBtn, hasZhihuDiagrams ? '已复制，交换图请在占位行处粘贴' : '已复制，去目标编辑器粘贴 ✓');
   }
 });
 
@@ -1459,8 +1490,9 @@ moreMenu.addEventListener('click', async (e) => {
   if (act === 'saveSource') saveSource();
   if (act === 'downloadHtml') {
     const result = resultForExport($('#moreBtn'));
-    if (result) download(result.exportHtml, 'article.html', 'text/html');
+    if (result) download(result.exportHtml, fileName('html'), 'text/html');
   }
+  if (act === 'saveDiagrams') void saveAllDiagrams();
   if (act === 'loadSample') addArticle(createArticle('示例文章', SAMPLE_DOC));
   if (act === 'clear') {
     if (!window.confirm('确定要清空当前内容吗？此操作不可撤销。')) return;
@@ -1523,8 +1555,18 @@ document.addEventListener('keydown', (e) => {
 });
 
 function saveSource() {
-  if (state.inputFormat === 'latex') download(state.content, 'article.tex', 'text/plain');
-  else download(state.content, 'article.md', 'text/markdown');
+  if (state.inputFormat === 'latex') download(state.content, fileName('tex'), 'text/plain');
+  else download(state.content, fileName('md'), 'text/markdown');
+}
+
+/** 用文章标题做文件名：去掉 Windows/macOS 不允许的字符，避免下载后还要手动改名。 */
+function fileName(extension: string): string {
+  const title = (state.articleTitle || '').trim()
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '-')
+    .replace(/^[\s.\-]+/, '')
+    .replace(/[\s.\-]+$/, '')
+    .slice(0, 60);
+  return (title || 'article') + '.' + extension;
 }
 
 function download(content: string, name: string, mime: string) {
@@ -1550,9 +1592,9 @@ warnBtn.addEventListener('click', () => {
     li.textContent = w;
     list.appendChild(li);
   }
-  $('#warnModal').classList.remove('hidden');
+  warnModal.classList.remove('hidden');
 });
-$('#warnCloseBtn').addEventListener('click', () => $('#warnModal').classList.add('hidden'));
+$('#warnCloseBtn').addEventListener('click', () => warnModal.classList.add('hidden'));
 
 /* ------------------------------------------------------------------ */
 /* 主题编辑器：可视化直观模式 + 专家代码模式                           */
@@ -1720,7 +1762,9 @@ function closeThemeDrawer() {
 $('#themeEditBtn').addEventListener('click', openThemeModal);
 $('#themeCloseBtn').addEventListener('click', closeThemeDrawer);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeThemeDrawer();
+  if (e.key !== 'Escape') return;
+  closeThemeDrawer();
+  if (!warnModal.classList.contains('hidden')) warnModal.classList.add('hidden');
 });
 
 // 主题画廊：点击卡片即时套用

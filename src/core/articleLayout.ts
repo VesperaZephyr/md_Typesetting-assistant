@@ -171,8 +171,125 @@ export function layoutProofEnds(html: string, besideDisplay: boolean): string {
   return template.innerHTML;
 }
 
+const ROMAN_VALUES: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+
+function romanValue(text: string): number | null {
+  const lower = text.toLowerCase();
+  if (!/^[ivxlcdm]+$/.test(lower)) return null;
+  let total = 0;
+  for (let i = 0; i < lower.length; i++) {
+    const current = ROMAN_VALUES[lower[i]!]!;
+    const next = ROMAN_VALUES[lower[i + 1] ?? ''] ?? 0;
+    total += current < next ? -current : current;
+  }
+  return total > 0 ? total : null;
+}
+
+/** 一个标签可能既是字母又是罗马数字（如 i），先列出所有解释，再挑能连续的那个。 */
+function labelReadings(label: string): Array<{ type: string; value: number }> {
+  const core = label.trim()
+    .replace(/^[（(]\s*/, '').replace(/\s*[）)]$/, '')
+    .replace(/[.．、:：]$/, '').trim();
+  const readings: Array<{ type: string; value: number }> = [];
+  if (/^\d{1,4}$/.test(core)) readings.push({ type: '1', value: Number(core) });
+  if (/^[a-z]$/.test(core)) readings.push({ type: 'a', value: core.charCodeAt(0) - 96 });
+  if (/^[A-Z]$/.test(core)) readings.push({ type: 'A', value: core.charCodeAt(0) - 64 });
+  const roman = romanValue(core);
+  if (roman !== null) readings.push({ type: core === core.toLowerCase() ? 'i' : 'I', value: roman });
+  return readings;
+}
+
+/** 找出能解释整组标签的编号体系，用于知乎的原生 `ol[type]`。 */
+export function enumerationScheme(labels: string[]): { type: string; start: number } | null {
+  const readings = labels.map(labelReadings);
+  for (const type of ['1', 'a', 'A', 'i', 'I']) {
+    const values = readings.map((options) => options.find((option) => option.type === type)?.value);
+    if (values.some((value) => value === undefined)) continue;
+    const numbers = values as number[];
+    const consecutive = numbers.every((value, index) => index === 0 || value === numbers[index - 1]! + 1);
+    if (consecutive) return { type, start: numbers[0]! };
+  }
+  return null;
+}
+
+export type EnumerationMode = 'preview' | 'wechat' | 'zhihu';
+
+const BLOCK_TAGS = new Set([
+  'P', 'DIV', 'SECTION', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'TABLE', 'FIGURE',
+  'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR',
+]);
+/** 嵌套层级缩进：两个全角空格（知乎保留全角空格，普通空格会被折叠）。 */
+const INDENT = '\u3000\u3000';
+
+function nodeHtml(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return (node as Text).data.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  return (node as Element).outerHTML;
+}
+
+/** 把一个块级子元素摊成若干文本行：段落按 <br> 断行，列表按项断行。 */
+function blockLines(element: Element): string[] {
+  if (element.tagName === 'UL' || element.tagName === 'OL') {
+    const lines: string[] = [];
+    for (const item of Array.from(element.querySelectorAll<HTMLLIElement>(':scope > li'))) {
+      for (const part of item.innerHTML.split(/<br\s*\/?>/i)) {
+        const text = part.trim();
+        if (text) lines.push(text);
+      }
+    }
+    return lines;
+  }
+  return element.innerHTML.split(/<br\s*\/?>/i).map((part) => part.trim()).filter(Boolean);
+}
+
+/**
+ * 知乎版列表：压成单个段落 + <br> 换行。
+ * 编号写成正文文本（知乎会把 ol 归一化成阿拉伯数字、并丢掉 type/start），
+ * 嵌套项用全角空格缩进，整块只占一个段落以免段间距过大。
+ */
+function flattenListToLines(list: HTMLOListElement, labels: Array<HTMLElement | null>): void {
+  const items = Array.from(list.querySelectorAll<HTMLLIElement>(':scope > li'));
+  const lines: string[] = [];
+  items.forEach((item, index) => {
+    const label = labels[index]?.dataset.enumerateLabel ?? '';
+    // 先摘掉标签 span：否则它会被当成正文的一部分，导致编号重复。
+    for (const stray of Array.from(item.querySelectorAll('span[data-enumerate-label]'))) stray.remove();
+    const own: string[] = [];
+    const nested: string[] = [];
+    let inline = '';
+    for (const child of Array.from(item.childNodes)) {
+      const element = child.nodeType === Node.ELEMENT_NODE ? (child as Element) : null;
+      if (element && BLOCK_TAGS.has(element.tagName)) {
+        // 段落算本级内容；列表（含已扁平化的嵌套列表）算下一级，缩进在下面统一加。
+        const isList = element.tagName === 'UL' || element.tagName === 'OL'
+          || element.hasAttribute('data-list-lines');
+        (isList ? nested : own).push(...blockLines(element));
+        continue;
+      }
+      inline += nodeHtml(child);
+    }
+    const head = inline.trim();
+    if (head) own.unshift(head);
+    if (own.length) {
+      own[0] = (label ? label + ' ' : '') + own[0];
+      lines.push(...own);
+    } else if (label) lines.push(label);
+    for (const line of nested) lines.push(INDENT + line);
+  });
+  if (!lines.length) {
+    list.remove();
+    return;
+  }
+  const paragraph = document.createElement('p');
+  // 标记来源，供外层列表判断「这是嵌套列表而不是普通段落」。
+  paragraph.setAttribute('data-list-lines', '');
+  paragraph.innerHTML = lines.join('<br>');
+  list.replaceWith(paragraph);
+}
+
 /** The HTML on the clipboard carries visible labels independently of editor CSS or list counters. */
-export function layoutEnumerations(html: string, browserPreview: boolean): string {
+export function layoutEnumerations(html: string, mode: EnumerationMode): string {
   if (!html.includes('data-enumerate-label')) return html;
   const template = document.createElement('template');
   template.innerHTML = html;
@@ -183,10 +300,16 @@ export function layoutEnumerations(html: string, browserPreview: boolean): strin
       ':scope > span[data-enumerate-label], :scope > p:first-child > span[data-enumerate-label]'));
     if (!labels.length || labels.some((label) => !label)) continue;
     const first = Number(labels[0]?.dataset.enumerateNative);
-    const explicit = labels.some((label) => !label?.dataset.enumerateNative) || (!browserPreview && first !== 1);
+    const explicit = labels.some((label) => !label?.dataset.enumerateNative) || (mode !== 'preview' && first !== 1);
     if (!explicit) {
       if (first !== 1) list.start = first;
       for (const label of labels) label?.remove();
+      continue;
+    }
+    if (mode === 'zhihu') {
+      // 知乎编辑器会丢掉 ol 的 type/start 与全部行内 style（实测：`ol[type=i]` 会变成 1. 2.），
+      // 所以自定义编号只能用文本表达：整块压成一段，每项一行、行内用 <br> 分隔，嵌套项用全角空格缩进。
+      flattenListToLines(list, labels);
       continue;
     }
     for (const label of labels) {
@@ -196,10 +319,11 @@ export function layoutEnumerations(html: string, browserPreview: boolean): strin
       if (value) {
         label!.textContent = value;
         label!.style.whiteSpace = 'nowrap';
-        label!.after(' ');
+        const next = label!.nextSibling;
+        if (!(next?.nodeType === Node.TEXT_NODE && /^[ \t]/.test(next.textContent ?? ''))) label!.after(' ');
       } else label!.remove();
     }
-    if (browserPreview) {
+    if (mode === 'preview') {
       list.style.listStyleType = 'none';
       continue;
     }
@@ -218,6 +342,9 @@ export function layoutEnumerations(html: string, browserPreview: boolean): strin
   for (const marker of template.content.querySelectorAll<HTMLElement>('[data-enumerate-label]')) {
     // If additional authored HTML prevents list recognition, keep the label as plain text.
     marker.replaceWith(marker.dataset.enumerateLabel ?? '');
+  }
+  for (const block of template.content.querySelectorAll('[data-list-lines]')) {
+    block.removeAttribute('data-list-lines');
   }
   return template.innerHTML;
 }

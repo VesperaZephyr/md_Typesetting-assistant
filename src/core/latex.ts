@@ -260,8 +260,15 @@ export function latexToMarkdown(src: string): LatexResult {
       s = s.replace(new RegExp('\\\\' + cmd + '\\s*(\\[[^\\]]*\\])?\\s*(\\{[^{}]*(?:\\{[^{}]*\\}[^{}]*)*\\})?[ \\t]*\\n?', 'g'), '');
     }
   }
+  if (/\\bibliography\s*\{/.test(source)) {
+    warn(warnings, '参考文献', 'BibTeX 的 \\bibliography 不会被展开；请改用 thebibliography，或把文献表粘贴进来');
+  }
 
   /* 5. 文本命令改写（注意顺序：长命令在前，\text 兜底在后） */
+  s = s.replace(/\\(begin|end)\s*\{\s*compact(enum|item|desc)\s*\}/g, (_match, boundary: string, kind: string) =>
+    '\\' + boundary + '{' + ({ enum: 'enumerate', item: 'itemize', desc: 'description' }[kind]) + '}');
+  const bibliography = convertBibliography(s, warnings);
+  s = bibliography.text;
   s = resolveReferences(s, segs, theorems, equationWithin, enumerateDefaults, warnings);
   const footnotes: string[] = [];
   s = replaceCmd(s, 'footnote', (note) => {
@@ -269,6 +276,7 @@ export function latexToMarkdown(src: string): LatexResult {
     return '[^latex-note-' + footnotes.length + ']';
   });
   if (footnotes.length) s += '\n\n' + footnotes.map((note, index) => '[^latex-note-' + (index + 1) + ']: ' + note).join('\n');
+  s = replaceCitations(s, bibliography.entries, warnings);
   s = processHref(s);
   s = replaceCmd(s, 'url', (x) => x);
   s = replaceCmd(s, 'textbf', (x) => `**${x.trim()}**`);
@@ -282,7 +290,6 @@ export function latexToMarkdown(src: string): LatexResult {
   s = replaceCmd(s, 'sout', (x) => '<s>' + x.trim() + '</s>');
   s = replaceCmd(s, 'emph', (x) => `*${x.trim()}*`);
   s = replaceCmd(s, 'textsuperscript', (x) => `<sup>${x}</sup>`);
-  s = replaceCmd(s, 'cite', (x) => `[${x.trim()}]`);
   s = replaceCmd(s, 'mbox', (x) => x);
   s = replaceCmd(s, 'text', (x) => x);
   /* 6. 环境转换 */
@@ -297,6 +304,8 @@ export function latexToMarkdown(src: string): LatexResult {
   s = convertSimpleEnv(s, 'keywords', (body) => '**关键词：** ' + body.replace(/\s+/g, ' ').trim());
   s = convertSimpleEnv(s, 'keyword', (body) => '**关键词：** ' + body.replace(/\s+/g, ' ').trim());
   s = convertSimpleEnv(s, 'center', (body) => body.trim());
+  s = convertCaptionOf(s);
+  s = convertStandaloneImages(s, warnings);
 
   /* 7. 章节标题 */
   s = replaceCmdLine(s, 'part', (x) => '# ' + x.trim());
@@ -348,6 +357,138 @@ export function latexToMarkdown(src: string): LatexResult {
 
 function quoteLines(body: string): string {
   return body.split('\n').map((l) => l.trim() ? '> ' + l.trimEnd() : '>').join('\n');
+}
+
+/* ------------------------------------------------------------------ */
+/* 参考文献（thebibliography）                                          */
+/* ------------------------------------------------------------------ */
+
+interface BibEntry {
+  key: string;
+  /** 正文里显示与引用的编号；\bibitem[标签] 用标签，否则按出现顺序编号 */
+  label: string;
+  anchor: string;
+}
+
+/**
+ * `\begin{thebibliography}` 直接改写成有序列表：条目正文仍留在原文中，
+ * 后续的 \emph / 数学占位符等处理照常生效；同时登记 key → 编号，供 \cite 使用。
+ */
+function convertBibliography(s: string, warnings: string[]): { text: string; entries: Map<string, BibEntry> } {
+  const entries = new Map<string, BibEntry>();
+  let count = 0;
+  const text = s.replace(
+    /\\begin\{thebibliography\}(?:\s*\{[^{}]*\})?([\s\S]*?)\\end\{thebibliography\}/g,
+    (_match, body: string) => {
+      const marks = [...body.matchAll(/\\bibitem(?![A-Za-z])\s*(?:\[([^\]]*)\])?\s*\{([^{}]*)\}/g)];
+      if (!marks.length) {
+        warn(warnings, '参考文献', 'thebibliography 中没有 \\bibitem，已跳过');
+        return '';
+      }
+      const lines = marks.map((mark, index) => {
+        const from = mark.index + mark[0].length;
+        const to = index + 1 < marks.length ? marks[index + 1]!.index : body.length;
+        const content = body.slice(from, to).replace(/\\newblock\b/g, ' ').replace(/\s*\n+\s*/g, ' ').trim();
+        count += 1;
+        const key = mark[2]!.trim();
+        const label = mark[1]?.trim() || String(count);
+        const anchor = 'latex-ref-bib-' + count;
+        if (key && !entries.has(key)) entries.set(key, { key, label, anchor });
+        if (!key) warn(warnings, '参考文献', '第 ' + count + ' 条文献缺少 \\bibitem 标签');
+        return (mark[1] ? '\\item[' + label + ']' : '\\item') + '<span id="' + anchor + '"></span> ' + content;
+      });
+      return '\n\n**参考文献**\n\n\\begin{enumerate}\n' + lines.join('\n') + '\n\\end{enumerate}\n\n';
+    },
+  );
+  if (!entries.size && /\\cite[A-Za-z]*\s*(?:\[[^\]]*\]\s*)?\{/.test(s)) {
+    warn(warnings, '参考文献', '正文有 \\cite 但没有 thebibliography，已保留文献标签');
+  }
+  return { text, entries };
+}
+
+/** `\cite` 系列 → 可点击的编号；`\upcite` 按中文期刊习惯排成上标。 */
+function replaceCitations(s: string, entries: Map<string, BibEntry>, warnings: string[]): string {
+  const pattern = /\\(cite|citep|citet|citealp|citealt|parencite|textcite|autocite|upcite)(\*)?\s*((?:\[[^\]]*\]\s*){0,2})\{([^{}]*)\}/g;
+  return s.replace(pattern, (_match, command: string, _star: string, options: string, keys: string) => {
+    const note = /\[([^\]]*)\]/.exec(options)?.[1]?.trim();
+    const list = keys.split(',').map((key) => key.trim()).filter(Boolean);
+    if (!list.length) return _match;
+    if (!entries.size) return '[' + list.join(', ') + (note ? ', ' + note : '') + ']';
+    const labels = list.map((key) => {
+      const entry = entries.get(key);
+      if (!entry) {
+        warn(warnings, '引用', '文献条目不存在：' + key);
+        return '<span data-latex-ref-issue="missing" title="文献条目不存在：' + escapeAttr(key) + '">??</span>';
+      }
+      return '<a href="#' + entry.anchor + '">' + escapeAttr(entry.label) + '</a>';
+    });
+    const body = '[' + labels.join(',') + (note ? ', ' + note : '') + ']';
+    return command === 'upcite' ? '<sup>' + body + '</sup>' : body;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 插图                                                                */
+/* ------------------------------------------------------------------ */
+
+/** `\captionof{figure}{…}` → 粗体图注（figure 环境之外单独使用插图时）。 */
+function convertCaptionOf(s: string): string {
+  let out = s;
+  let guard = 0;
+  while (guard++ < 200) {
+    const match = /\\captionof(?![A-Za-z])\s*/.exec(out);
+    if (!match) break;
+    const kind = readArg(out, match.index + match[0].length);
+    if (!kind) break;
+    const caption = readArg(out, kind[1]);
+    if (!caption) break;
+    out = out.slice(0, match.index) + '**' + caption[0].trim() + '**' + out.slice(caption[1]);
+  }
+  return out;
+}
+
+/** 把 LaTeX 长度写法换成 CSS：0.6\textwidth → 60%，8cm 原样保留。 */
+function cssLength(spec: string): string | undefined {
+  const value = spec.trim().replace(/^\{/, '').replace(/\}$/, '').trim();
+  const fraction = /^([\d.]*)\s*\\(?:textwidth|linewidth|columnwidth|hsize)$/.exec(value);
+  if (fraction) {
+    const factor = fraction[1] ? Number(fraction[1]) : 1;
+    if (!Number.isFinite(factor) || factor <= 0) return undefined;
+    return Math.round(factor * 100) + '%';
+  }
+  if (/^[\d.]+\s*(?:cm|mm|in|pt|pc|px|em|rem)$/.test(value)) return value.replace(/\s+/g, '');
+  if (/^[\d.]+%$/.test(value)) return value;
+  return undefined;
+}
+
+/**
+ * figure 环境之外的 `\includegraphics`（常见于 TikZ 导出的图、center 环境里直接插图）。
+ * 宽度选项转成内联样式，公众号与预览都能按比例显示。
+ */
+function convertStandaloneImages(s: string, warnings: string[]): string {
+  return s.replace(
+    /\\includegraphics(?![A-Za-z])\s*(?:\[([^\]]*)\])?\s*\{([^{}]*)\}/g,
+    (_match, options: string | undefined, path: string) => {
+      const src = path.trim();
+      if (!src) return '';
+      const option = (name: string) => new RegExp('(?:^|,)\\s*' + name + '\\s*=\\s*([^,]*)').exec(options ?? '')?.[1];
+      const styles = ['max-width:100%'];
+      const width = option('width');
+      if (width) {
+        const css = cssLength(width);
+        if (css) styles.push('width:' + css);
+        else warn(warnings, '插图', '无法解析图片宽度：' + width.trim() + '，已按原始尺寸显示');
+      }
+      const height = option('height');
+      const heightCss = height ? cssLength(height) : undefined;
+      styles.push(heightCss ? 'height:' + heightCss : 'height:auto');
+      if (/\.[pP][dD][fF]$/.test(src)) {
+        warn(warnings, '插图', 'PDF 图片无法在网页中显示：' + src + '，请先导出为 PNG 或 SVG');
+      }
+      const alt = option('alt')?.trim() ?? '';
+      return '<img src="' + escapeAttr(src) + '" alt="' + escapeAttr(alt) + '" style="' + styles.join(';') + ';">';
+    },
+  );
 }
 
 /** \href{url}{text} 双参数处理 */
@@ -543,8 +684,9 @@ function resolveReferences(
       list.target = { title: '条目', number: explicit === undefined
         ? formatEnumeration(listText(ref ?? pattern ?? '\\arabic*'), number, parents) : printed };
       const native = explicit === undefined && pattern === undefined ? String(number) : '';
+      // 标签后面只留源文本自带的一个空格，否则 HTML 里会出现两个连续空格。
       return '\\item <span data-enumerate-label="' + escapeAttr(printed) + '" data-enumerate-native="'
-        + native + '"></span> ';
+        + native + '"></span>';
     }
     if (label !== undefined) {
       const frame = [...scopes].reverse().find((scope) => scope.capturesLabel);

@@ -3,3 +3,9 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+
+# AI 助手本地工作数据
+.workbuddy/
+
+# 单篇文章的排版素材（原稿、LaTeX 编译产物），不属于工具源码
+zhihu-repair/

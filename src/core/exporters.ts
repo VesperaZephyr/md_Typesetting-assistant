@@ -82,13 +82,31 @@ export function zhihuEquationImg(tex: string, display: boolean): string {
   return `<img src="${src}" alt="${escapeAttr(tex)}" eeimg="${display ? 2 : 1}">`;
 }
 
+/** 知乎的公式渲染不认识 mathtools 的定界命令，换成等价符号。 */
+const ZHIHU_TEX_ALIASES: Record<string, string> = {
+  '\\coloneqq': ':=',
+  '\\coloneq': ':=',
+  '\\eqqcolon': '=:',
+  '\\eqcolon': '=:',
+  // 实测知乎的 MathJax 里 \qed 会渲染成红色报错，∎ 要用 \square。
+  '\\qed': '\\square',
+  '\\qedhere': '\\square',
+};
+
 export function normalizeZhihuTex(tex: string): string {
-  return tex.replace(/\\(?:[a-zA-Z]+|[^a-zA-Z])/g, (command) =>
-    command === '\\coloneqq' ? ':=' : command);
+  const patched = tex
+    // \mathds{1}（dsfont）在知乎报错，\mathbb 可用。
+    .replace(/\\mathds\s*\{/g, '\\mathbb{')
+    // \textcolor{c}{x} 报错，{\color{c} x} 可用。
+    .replace(/\\textcolor\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, (_m, color: string, body: string) => '{\\color{' + color + '}' + body + '}')
+    // \intertext / \shortintertext 报错，退化成独占一行的 \text。
+    .replace(/\\(?:short)?intertext\s*\{([^{}]*)\}/g, (_m, text: string) => '\\text{' + text + '}\\\\');
+  return patched.replace(/\\(?:[a-zA-Z]+|[^a-zA-Z])/g, (command) => ZHIHU_TEX_ALIASES[command] ?? command);
 }
 
+/** id 是交换图在文中的出现顺序（从 1 开始）。 */
 export function diagramFilename(id: string): string {
-  return 'tikzcd-' + (Number(id) + 1) + '.png';
+  return 'tikzcd-' + id + '.png';
 }
 
 /** 知乎以换行分隔引用段落，段尾的空节点会被粘贴成额外空行。 */
@@ -114,11 +132,18 @@ export function normalizeZhihuQuotes(root: DocumentFragment): void {
       || Array.from(quote.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) continue;
     const content = document.createDocumentFragment();
     for (const p of paragraphs) {
-      if (content.hasChildNodes()) content.append(document.createElement('br'), document.createElement('br'));
+      // 单个 <br> 只是换行；两个 <br> 会在知乎里撑出一整行空白（定理标题与正文之间就是这样多出空行的）。
+      if (content.hasChildNodes()) content.append(document.createElement('br'));
       content.append(...Array.from(p.childNodes));
     }
     quote.replaceChildren(content);
   }
+}
+
+/** 知乎里的交换图占位行。知乎拒收 base64（data URI）图片，剪贴板导出只能留一行文字占位。 */
+export function diagramPlaceholder(id: string): string {
+  // 占位文字要能被一眼认出来：知乎里这一行就是待插图的位置。
+  return '【交换图 ' + id + ' ｜ 在此粘贴 ' + diagramFilename(id) + ' 后删除本行】';
 }
 
 /** 为知乎剪贴板保留插图位置，下载的 HTML 则保留嵌入的 PNG。 */
@@ -126,9 +151,10 @@ export function zhihuClipboardHtml(html: string): string {
   if (!html.includes('data-zhihu-diagram=')) return html;
   const template = document.createElement('template');
   template.innerHTML = html;
-  for (const diagram of template.content.querySelectorAll('section[data-zhihu-diagram]')) {
+  for (const diagram of template.content.querySelectorAll('[data-zhihu-diagram]')) {
+    const id = diagram.getAttribute('data-zhihu-diagram')!;
     const placeholder = document.createElement('p');
-    placeholder.textContent = '【交换图 ' + diagramFilename(diagram.getAttribute('data-zhihu-diagram')!) + '】';
+    placeholder.textContent = diagramPlaceholder(id);
     diagram.replaceWith(placeholder);
   }
   return template.innerHTML;

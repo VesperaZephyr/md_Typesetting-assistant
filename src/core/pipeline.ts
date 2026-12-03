@@ -4,11 +4,12 @@
  *         → 主题样式落地 → 平台整理（公众号/知乎）→ 公式标记替换 → 导出 HTML
  */
 import { md, renderMarkdownWithSourceLines } from './markdown';
-import { layoutInlineMath, styleTheoremCards, highlightReferenceIssues, layoutProofEnds, layoutEnumerations } from './articleLayout';
+import { layoutInlineMath, styleTheoremCards, highlightReferenceIssues, layoutProofEnds, layoutEnumerations, type EnumerationMode } from './articleLayout';
 import { displayMathPlaceholders, extractMath, restoreMath, type MathSeg } from './mathExtract';
 import { latexToMarkdown, expandZeroArgMacros, PROOF_END_MARKUP } from './latex';
 import { renderTexToSvg, renderTexToPng, svgExToPx, svgToPng, MathRenderError } from './mathRender';
 import { renderTikzDiagram } from './tikzRender';
+import { tidyZhihuMarkup } from './zhihuTidy';
 import { applyThemeStyles, type Theme } from './themes';
 import {
   escapeAttr, inlineHljsColors, stripClasses, stripStyles,
@@ -45,7 +46,8 @@ export interface ConvertResult {
 }
 
 async function renderSegDiagram(seg: MathSeg, opts: ConvertOptions, preamble: string,
-  warnings: string[], diagramCache: Map<string, string>, downloadable?: Map<string, string>): Promise<string> {
+  warnings: string[], diagramCache: Map<string, string>, order: number,
+  downloadable?: Map<string, string>): Promise<string> {
   try {
     if (seg.diagram === 'tikzpicture') throw new Error('普通 tikzpicture 暂不支持');
     const theme = document.createElement('span').style;
@@ -55,12 +57,13 @@ async function renderSegDiagram(seg: MathSeg, opts: ConvertOptions, preamble: st
     const key = JSON.stringify([ink, paper, seg.tex]);
     const svg = diagramCache.get(key) ?? renderTikzDiagram(seg.tex, preamble, ink, paper);
     diagramCache.set(key, svg);
-    const diagramId = seg.placeholder.slice('@@MATH'.length, -2);
+    const diagramId = String(order);
     downloadable?.set(diagramId, svg);
     let markup = svg;
     if ((!downloadable && opts.platform === 'zhihu') || (opts.platform === 'wechat' && opts.wechatMath === 'png')) {
-      const png = await svgToPng(svg);
-      markup = '<img alt="交换图" src="' + png.dataUrl + '" width="' + png.width + '" height="' + png.height
+      // 知乎会忽略 img 的 width/height，按位图原始像素显示，因此按 3 倍导出才够清晰。
+      const png = await svgToPng(svg, opts.platform === 'zhihu' ? 3 : 2);
+      markup = '<img alt="交换图 ' + order + '" src="' + png.dataUrl + '" width="' + png.width + '" height="' + png.height
         + '" style="max-width:100%;height:auto;">';
     }
     const zhihu = opts.platform === 'zhihu';
@@ -159,8 +162,9 @@ function demoteH1ToH2(root: DocumentFragment | HTMLElement): void {
 
 /** 提示本地相对路径图片（公众号/知乎无法读取） */
 function warnLocalImages(html: string, warnings: string[]): void {
-  const srcs = Array.from(html.matchAll(/<img[^>]+src="([^"]+)"/g)).map((m) => m[1]!);
-  const local = [...new Set(srcs.filter((s) => !/^(https?:|data:|blob:)/i.test(s)))];
+  const srcs = Array.from(html.matchAll(/<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/gi),
+    (match) => match[1] ?? match[2] ?? '');
+  const local = [...new Set(srcs.filter((s) => s && !/^(https?:|data:|blob:|\/\/)/i.test(s)))];
   if (local.length) {
     const sample = local.slice(0, 3).join('、');
     warnings.push(`检测到 ${local.length} 个本地路径图片（${sample}）：公众号/知乎无法读取，请先上传图床后替换。`);
@@ -195,8 +199,14 @@ async function substitute(
 ): Promise<string> {
   const renderLocally = opts.platform === 'wechat' || downloadable !== undefined;
   const cache = new Map<string, string>();
-  const renderOne = async (seg: MathSeg): Promise<string> => {
-    if (seg.diagram) return renderSegDiagram(seg, opts, preamble, warnings, diagramCache, downloadable);
+  // 交换图按出现顺序编号，剪贴板占位与下载文件名都用这个序号。
+  const figureOrder = new Map<number, number>();
+  let figureCount = 0;
+  for (const [index, seg] of segs.entries()) if (seg.diagram) figureOrder.set(index, ++figureCount);
+  const renderOne = async (seg: MathSeg, index: number): Promise<string> => {
+    if (seg.diagram) {
+      return renderSegDiagram(seg, opts, preamble, warnings, diagramCache, figureOrder.get(index) ?? index + 1, downloadable);
+    }
     const key = (seg.display ? 'display|' : 'inline|') + seg.tex;
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
@@ -228,7 +238,7 @@ async function substitute(
   for (let i = 0; i < segs.length; i++) {
     const pause = checkpoint();
     if (pause) await pause;
-    rendered.set('@@MATH' + i + '@@', await renderOne(segs[i]!));
+    rendered.set('@@MATH' + i + '@@', await renderOne(segs[i]!, i));
   }
 
   // 行间公式独占段落时，把整个 <p> 一起替换为块级标记。
@@ -244,7 +254,9 @@ async function substitute(
     });
   }
   html = html.replace(/@@MATH(\d+)@@/g, (m0, idx) => rendered.get('@@MATH' + idx + '@@') ?? m0);
-  return layoutEnumerations(layoutProofEnds(html, renderLocally), downloadable !== undefined);
+  const mode: EnumerationMode = downloadable !== undefined ? 'preview'
+    : opts.platform === 'zhihu' ? 'zhihu' : 'wechat';
+  return layoutEnumerations(layoutProofEnds(html, renderLocally), mode);
 }
 
 /**
@@ -331,6 +343,10 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
     stripClasses(tpl.content, {
       keepClass: (el, cls) => cls === 'content_image' && el.tagName === 'IMG',
     });
+    // 知乎会把文内片段当成普通链接，显示链接图标且无法跳到导出的锚点。
+    for (const link of tpl.content.querySelectorAll('a[href^="#latex-ref-"]')) {
+      link.replaceWith(...Array.from(link.childNodes));
+    }
     if (opts.zhihuDemoteH1) demoteH1ToH2(tpl.content);
     // 知乎公式不经过 MathJax，宏需要文本展开
     exportSegs = segs.map((seg) => {
@@ -343,18 +359,33 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
     });
     tpl.innerHTML = await substitute(tpl.innerHTML, exportSegs, opts, preamble, warnings, diagramCache, checkpoint);
     normalizeZhihuQuotes(tpl.content);
-    exportHtml = tpl.innerHTML;
+    // 知乎会按自己的规则补救未知结构，补救出来的就是空行与错位；这里先压平再交出去。
+    exportHtml = tidyZhihuMarkup(tpl.innerHTML);
+    if (tpl.content.querySelector('table')) {
+      warnings.push('知乎对表格支持有限：会保留行列结构，但列宽与边框由它自己的样式决定，宽表可能被压缩，必要时改成图片。');
+    }
+    // 实测：知乎的表格单元格不接收图片，单元格里的公式图片被丢掉、只剩 alt 文字
+    // （$H$ 变成 H，$T^*$ 变成 T^*）。这类表格要在知乎里显示公式，只能整表转成图片。
+    if (/<t[dh][^>]*>(?:(?!<\/t[dh]>)[\s\S])*<img/i.test(exportHtml)) {
+      warnings.push('知乎会丢掉表格单元格里的图片（公式图片只剩替代文字，例如 $H$ 显示为 H）。表格里要放公式，请把整张表转成图片，或直接把单元格写成文字。');
+    }
     if (diagramSvgs.size) {
-      warnings.push('粘贴到知乎后，在交换图标记处粘贴预览中的 PNG，或下载 PNG 并在知乎编辑器中上传。Markdown 纯文本模式会保留交换图源码。');
+      warnings.push('知乎不接受 base64 图片：实测把带 data URI 的图粘贴进去，整块显示「图片导入失败，请重新上传」。所以复制出来的正文里交换图只是占位行「【交换图 N】」，请在预览里点该图的「复制 PNG」，回到知乎选中占位行粘贴；「更多 → 下载交换图 ZIP」可一次取走全部图片。');
     }
   }
 
   /* ---- 纯文本（知乎 Markdown 直贴模式） ---- */
-  const plainSource = skeleton.split(PROOF_END_MARKUP).join('∎').replace(
-    /^([ \t>]*)\d+\.[ \t]+<span data-enumerate-label="([^"]*)" data-enumerate-native="(\d*)"><\/span>[ \t]*/gm,
-    (_match, indent: string, label: string, native: string) => indent + (native ? native + '.' : label
-      .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')) + ' ',
-  );
+  // 锚点与 <a> 只在网页里有用；纯文本模式要把它们还原成可读编号，否则粘贴后会出现原始 HTML。
+  const plainSource = skeleton
+    .split(PROOF_END_MARKUP).join('∎')
+    .replace(/<span[^>]*\bid="latex-ref-[^"]*"[^>]*>\s*<\/span>/g, '')
+    .replace(/<span[^>]*\bdata-latex-ref-issue="[^"]*"[^>]*>\s*(\?\?)\s*<\/span>/g, '$1')
+    .replace(/<a\b[^>]*>([\s\S]*?)<\/a>/g, '$1')
+    .replace(
+      /^([ \t>]*)\d+\.[ \t]+<span data-enumerate-label="([^"]*)" data-enumerate-native="(\d*)"><\/span>[ \t]*/gm,
+      (_match, indent: string, label: string, native: string) => indent + (native ? native + '.' : label
+        .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')) + ' ',
+    );
   const plainText = restoreMath(plainSource, exportSegs, (seg) =>
     seg.diagram ? seg.raw : zhihuEquationText(seg.tex, seg.display)
   );
