@@ -3,10 +3,11 @@
  *   源文本 →（LaTeX 预处理）→ 数学提取 → Markdown 渲染 → 代码高亮内联
  *         → 主题样式落地 → 平台整理（公众号/知乎）→ 公式标记替换 → 导出 HTML
  */
+import { cleanPath, type Assets } from './project';
 import { md, renderMarkdownWithSourceLines } from './markdown';
 import { layoutInlineMath, styleTheoremCards, highlightReferenceIssues, layoutProofEnds, layoutEnumerations, type EnumerationMode } from './articleLayout';
 import { displayMathPlaceholders, extractMath, restoreMath, type MathSeg } from './mathExtract';
-import { latexToMarkdown, expandZeroArgMacros, PROOF_END_MARKUP } from './latex';
+import { latexToMarkdown, personalMacros, expandZhihuMacros, PROOF_END_MARKUP } from './latex';
 import { renderTexToSvg, renderTexToPng, svgExToPx, svgToPng, MathRenderError } from './mathRender';
 import { renderTikzDiagram } from './tikzRender';
 import { tidyZhihuMarkup } from './zhihuTidy';
@@ -30,10 +31,15 @@ export interface ConvertOptions {
   wechatLinkFootnotes?: boolean;
   /** 知乎：把正文里的 h1 降级为 h2（文章标题通常填在知乎标题栏） */
   zhihuDemoteH1?: boolean;
+  assets?: Assets;
+  macroSource?: string;
+  fitMath?: boolean;
   isCurrent?: () => boolean;
 }
 
+export interface FormulaIssue { from: number; to: number; line: number; message: string; error: boolean; width?: number }
 export interface ConvertResult {
+  issues: FormulaIssue[];
   /** 最终粘贴用 HTML（随平台与公式模式变化） */
   exportHtml: string;
   /** 视觉预览 HTML：始终用当前主题 + SVG 公式，所见即所想 */
@@ -81,11 +87,15 @@ async function renderSegDiagram(seg: MathSeg, opts: ConvertOptions, preamble: st
   }
 }
 
-function renderSegSvg(seg: MathSeg, preamble: string, unit: 'ex' | 'px' = 'ex'): string {
+function renderSegSvg(seg: MathSeg, preamble: string, unit: 'ex' | 'px', fit = false): string {
   try {
     let svg = renderTexToSvg(seg.tex, seg.display, preamble);
-    if (unit === 'px') svg = svgExToPx(svg).svg;
+    if (unit === 'px' || (seg.display && fit && svg.includes('width="100%"'))) svg = svgExToPx(svg).svg;
     if (seg.display) {
+      const sizing = fit ? 'max-width:100%;height:auto;' : 'max-width:none;';
+      svg = /^<svg\b[^>]*\sstyle="/.test(svg)
+        ? svg.replace(/^(<svg\b[^>]*?\sstyle=")/, '$1' + sizing)
+        : svg.replace('<svg ', '<svg style="' + sizing + '" ');
       return `<section style="text-align:center;margin:1.2em 0;overflow-x:auto;">${svg}</section>`;
     }
     return svg;
@@ -95,14 +105,14 @@ function renderSegSvg(seg: MathSeg, preamble: string, unit: 'ex' | 'px' = 'ex'):
   }
 }
 
-function renderSegPng(seg: MathSeg, preamble: string) {
+function renderSegPng(seg: MathSeg, preamble: string, fit = false) {
   return (async () => {
     try {
       const png = await renderTexToPng(seg.tex, seg.display, preamble);
-      const style = `vertical-align:${png.vAlign}px;width:${png.width}px;height:${png.height}px;max-width:100%;`;
+      const style = `vertical-align:${png.vAlign}px;width:${png.width}px;height:auto;${!seg.display || fit ? 'max-width:100%;' : ''}`;
       const img = `<img src="${png.dataUrl}" style="${style}" alt="公式">`;
       if (seg.display) {
-        return `<section style="text-align:center;margin:1.2em 0;">${img}</section>`;
+        return `<section style="text-align:center;margin:1.2em 0;overflow-x:auto;">${img}</section>`;
       }
       return img;
     } catch (e) {
@@ -196,6 +206,7 @@ async function substitute(
   diagramCache: Map<string, string>,
   checkpoint: ReturnType<typeof conversionCheckpoint>,
   downloadable?: Map<string, string>,
+  report?: (index: number, message: string, error: boolean, width?: number) => void,
 ): Promise<string> {
   const renderLocally = opts.platform === 'wechat' || downloadable !== undefined;
   const cache = new Map<string, string>();
@@ -214,10 +225,10 @@ async function substitute(
     try {
       if (renderLocally) {
         markup = opts.wechatMath === 'svg'
-          ? renderSegSvg(seg, preamble)
+          ? renderSegSvg(seg, preamble, 'ex', opts.fitMath)
           : opts.wechatMath === 'svg-px'
-            ? renderSegSvg(seg, preamble, 'px')
-            : await renderSegPng(seg, preamble);
+            ? renderSegSvg(seg, preamble, 'px', opts.fitMath)
+            : await renderSegPng(seg, preamble, opts.fitMath);
       } else if (opts.zhihuMath === 'eeimg') {
         markup = zhihuEquationImg(seg.tex, seg.display);
       } else {
@@ -229,6 +240,7 @@ async function substitute(
       markup = renderLocally
         ? `<span style="color:#e05555;">[公式错误：${escapeAttr(seg.tex)}]</span>`
         : escapeAttr(zhihuEquationText(seg.tex, seg.display));
+      return markup;
     }
     cache.set(key, markup);
     return markup;
@@ -238,7 +250,23 @@ async function substitute(
   for (let i = 0; i < segs.length; i++) {
     const pause = checkpoint();
     if (pause) await pause;
-    rendered.set('@@MATH' + i + '@@', await renderOne(segs[i]!, i));
+    const seg = segs[i]!;
+    const start = warnings.length;
+    const markup = await renderOne(seg, i);
+    rendered.set(seg.placeholder, markup);
+    if (report && !seg.diagram) {
+      if (warnings.length > start) report(i, warnings[start], true);
+      else if (seg.display) {
+        const width = /<svg\b[^>]*?\bwidth="([\d.]+)ex"/.exec(markup) ?? /min-width:\s*([\d.]+)ex/.exec(markup);
+        if (width && Number(width[1]) * 8 > 343) {
+          const policy = opts.platform === 'zhihu' ? '知乎会重新排版，建议手动拆行。'
+            : opts.fitMath ? '已启用等比缩放，请核对字号。' : '可横向滚动，也可在「数学设置」启用缩放。';
+          const msg = '行间公式可能超出手机正文宽度（按 343 px 估算）。' + policy;
+          warnings.push(msg);
+          report(i, msg, false, Math.round(Number(width[1]) * 8));
+        }
+      }
+    }
   }
 
   // 行间公式独占段落时，把整个 <p> 一起替换为块级标记。
@@ -283,11 +311,51 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
     segs = r.segs;
   }
 
-  const baseHtml = opts.inputFormat === 'markdown' ? renderMarkdownWithSourceLines(skeleton, segs)
+  if (opts.macroSource) {
+    const local = new Set(mathMacros.map(m => m.name));
+    const shared = personalMacros(opts.macroSource).filter(m => !local.has(m.name));
+    mathMacros = [...shared, ...mathMacros];
+    preamble = mathMacros.map(m => m.def).join('\n');
+  }
+  const issues: FormulaIssue[] = [];
+  let originals: MathSeg[] | undefined;
+  let scanned = 0, line = 0;
+  function report(index: number, message: string, error: boolean, width?: number) {
+    const seg = segs[index];
+    let from = seg.offset;
+    if (opts.inputFormat === 'latex') {
+      originals ??= extractMath(source).segs;
+      const original = originals[index];
+      from = original?.raw === seg.raw ? original.offset : source.indexOf(seg.raw);
+    }
+    if (from === undefined || from < 0) return;
+    if (from < scanned) { scanned = 0; line = 0; }
+    while (scanned < from) if (source[scanned++] === '\n') line++;
+    issues.push({ from, to: from + seg.raw.length, message, error, line, width });
+  }
+
+  let baseHtml = opts.inputFormat === 'markdown' ? renderMarkdownWithSourceLines(skeleton, segs)
     : md.render(skeleton, { displayMathPlaceholders: displayMathPlaceholders(segs) });
   const diagramCount = segs.filter((seg) => seg.diagram).length;
   const diagramCache = new Map<string, string>();
   const diagramSvgs = new Map<string, string>();
+  if (opts.assets && Object.keys(opts.assets).length) {
+    const images = document.createElement('template');
+    images.innerHTML = baseHtml;
+    let count = 0;
+    for (const img of images.content.querySelectorAll('img[src]')) {
+      let path = img.getAttribute('src')!;
+      if (/^(?:[a-z]+:|\/\/)/i.test(path)) continue;
+      try { path = decodeURIComponent(path); } catch { /* literal % */ }
+      const name = cleanPath(path);
+      if (!Object.prototype.hasOwnProperty.call(opts.assets, name)) continue;
+      img.setAttribute('src', opts.assets[name]);
+      if (opts.platform === 'zhihu') img.setAttribute('data-local-picture', name);
+      count++;
+    }
+    if (count && opts.platform === 'zhihu') warnings.push('已匹配 ' + count + ' 张本地图片。知乎富文本使用文件名占位，请从「图表与资源」复制图片粘贴。');
+    baseHtml = images.innerHTML;
+  }
   warnLocalImages(baseHtml, warnings);
   const afterParsing = checkpoint();
   if (afterParsing) await afterParsing;
@@ -312,7 +380,7 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
   const previewSkeletonHtml = previewWrap.outerHTML;
   let previewHtml: string;
   try {
-    previewHtml = await substitute(previewSkeletonHtml, segs, { ...opts, wechatMath: 'svg' }, preamble, warnings, diagramCache, checkpoint, diagramSvgs);
+    previewHtml = await substitute(previewSkeletonHtml, segs, { ...opts, wechatMath: 'svg' }, preamble, warnings, diagramCache, checkpoint, diagramSvgs, report);
   } catch {
     previewHtml = previewSkeletonHtml;
   }
@@ -351,9 +419,9 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
     // 知乎公式不经过 MathJax，宏需要文本展开
     exportSegs = segs.map((seg) => {
       if (seg.diagram) return seg;
-      const { tex, usedArgMacros } = expandZeroArgMacros(seg.tex, mathMacros);
+      const { tex, usedArgMacros } = expandZhihuMacros(seg.tex, mathMacros);
       if (usedArgMacros.length) {
-        warnings.push(`宏 ${[...new Set(usedArgMacros)].join(' ')} 带参数，知乎公式模式不支持，请手动展开`);
+        warnings.push(`宏 ${[...new Set(usedArgMacros)].join(' ')} 未能安全展开，请在知乎发布前手动展开`);
       }
       return { ...seg, tex: normalizeZhihuTex(tex) };
     });
@@ -394,7 +462,7 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
     exportHtml,
     previewHtml,
     plainText,
-    warnings: [...new Set(warnings)],
+    issues, warnings: [...new Set(warnings)],
     stats: { chars: source.length, mathCount: segs.length - diagramCount, diagramCount },
     diagramSvgs,
   };

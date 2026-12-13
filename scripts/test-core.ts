@@ -2,7 +2,7 @@
  * 核心回归测试：node_modules/.bin/tsx scripts/test-core.ts
  */
 import { displayMathPlaceholders, extractMath } from '../src/core/mathExtract';
-import { latexToMarkdown } from '../src/core/latex';
+import { latexToMarkdown, personalMacros, expandZhihuMacros } from '../src/core/latex';
 import { md, renderMarkdownWithSourceLines } from '../src/core/markdown';
 import { sourceLocation } from '../src/core/sourceLocation';
 import { findText, formatSelection, insertFootnote, replaceAllText } from '../src/core/editorTools';
@@ -457,6 +457,41 @@ console.log('\n[主题系统]');
   check('奇幻主题保留各自的正文和手写标题样式', BUILTIN_THEMES.filter((theme) => theme.category === 'fantasy').every(
     (theme) => validateTheme(theme) === null && theme.styles.root?.includes('line-height:1.9')
       && theme.styles.h3?.includes('position:relative')));
+}
+
+import { documentOutline, publicationChecks } from '../src/core/workbench';
+{
+  const headings = documentOutline('# 正文\n~~~ts\n## 示例\n~~~\n## 第二节\n**定理 1**', false);
+  check('大纲跳过围栏代码并保留实际行号', headings.map(h => h.line).join() === '0,4,5');
+  const tex = documentOutline('% \\section{注释}\n\\section*{第一节}\n\\begin{theorem}[紧性]', true);
+  check('识别星号章节和定理名', tex.length === 2 && tex[1].title === '定理 紧性');
+  const checks = publicationChecks('\\label{a}\n\\cref{a,b}\n\\label{a}\n![图](pic.png)', [
+    '重复标签: a', '交叉引用: 请核对标签：b', '检测到 1 个本地路径图片（pic.png）：请上传。', '已将 2 个外部链接转为文末参考链接']);
+  check('定位重复标签和多目标引用', checks[0].targets.join() === '0,2' && checks[1].targets.join() === '1');
+  check('定位本地图片并区分提示', checks[2].targets.join() === '3' && checks[3].info);
+}
+
+import { changedLines, readBackup } from '../src/core/library';
+{
+  const diff = changedLines('开头\n旧稿\n结尾', '开头\n新稿\n补充\n结尾');
+  check('历史版本对比折叠相同首尾', diff.start === 2 && diff.before.join() === '旧稿' && diff.after.join() === '新稿,补充');
+  const insert = changedLines('甲\n乙', '甲\n丙\n乙');
+  check('历史版本识别插入行', insert.start === 2 && !insert.before.length && insert.after.join() === '丙');
+  let rejected = false;
+  try {
+    readBackup(JSON.stringify({ format: 'md2publish-library', version: 1, articles: [{title:'缺少正文'}],
+      customThemes: {}, versions: [] }), {}, () => 'fresh');
+  } catch { rejected = true; }
+  check('拒绝无效备份文章', rejected);
+}
+
+{
+  const macros = personalMacros('\\newcommand{\\RR}{\\mathbb{R}}\\newcommand{\\pair}[2]{(#1,#2)}\\DeclareMathOperator{\\rankOf}{rank}');
+  check('知乎嵌套宏与多参数宏', expandZhihuMacros('\\pair{\\RR}{x_{1}}', macros).tex === '(\\mathbb{R},x_{1})');
+  check('知乎算子保留正体', expandZhihuMacros('\\rankOf A', macros).tex === '\\operatorname{rank} A');
+  check('缺少参数时保留命令并提示', expandZhihuMacros('\\pair{x}', macros).usedArgMacros.includes('\\pair'));
+  check('递归宏终止并提示', expandZhihuMacros('\\loopMe', personalMacros('\\newcommand{\\loopMe}{\\loopMe}')).usedArgMacros.includes('\\loopMe'));
+  check('公式偏移跳过行内代码', extractMath('＃ `$x$` $y$').segs[0].offset === 8);
 }
 
 console.log(`\n结果：${passed} 通过，${failed} 失败\n`);

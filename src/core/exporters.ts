@@ -39,6 +39,7 @@ export function stripClasses(
     if (!anchors.has(el.id)) el.removeAttribute('id');
     for (const name of Array.from(el.attributes)) {
       if (name.name === 'data-proof-end' || name.name === 'data-enumerate-label' || name.name === 'data-enumerate-native') continue;
+      if (name.name === 'data-local-picture' && el.tagName === 'IMG' && el.getAttribute('src')?.startsWith('data:image/')) continue;
       if (keep.keepSourceLines && name.name === 'data-source-lines') continue;
       if (name.name.startsWith('data-') || name.name.startsWith('aria-')) el.removeAttribute(name.name);
     }
@@ -148,9 +149,12 @@ export function diagramPlaceholder(id: string): string {
 
 /** 为知乎剪贴板保留插图位置，下载的 HTML 则保留嵌入的 PNG。 */
 export function zhihuClipboardHtml(html: string): string {
-  if (!html.includes('data-zhihu-diagram=')) return html;
+  if (!html.includes('data-zhihu-diagram=') && !html.includes('data-local-picture=')) return html;
   const template = document.createElement('template');
   template.innerHTML = html;
+  for (const img of template.content.querySelectorAll('img[data-local-picture]')) {
+    img.replaceWith(document.createTextNode('【插图 ' + img.getAttribute('data-local-picture') + ' ｜ 请在此粘贴图片】'));
+  }
   for (const diagram of template.content.querySelectorAll('[data-zhihu-diagram]')) {
     const id = diagram.getAttribute('data-zhihu-diagram')!;
     const placeholder = document.createElement('p');

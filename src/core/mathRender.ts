@@ -15,11 +15,12 @@ let texJax: InstanceType<typeof TeX> | null = null;
 let svgJax: InstanceType<typeof SVG> | null = null;
 let mjDoc: ReturnType<typeof mathjax.document> | null = null;
 
-function initMathJax() {
-  if (mjDoc) return;
-  const adaptor = browserAdaptor();
-  RegisterHTMLHandler(adaptor);
-  texJax = new TeX({ packages: AllPackages });
+let activePreamble = '';
+function initMathJax(preamble: string) {
+  if (mjDoc && preamble === activePreamble) return;
+  if (!mjDoc) RegisterHTMLHandler(browserAdaptor());
+  activePreamble = preamble;
+  texJax = new TeX({ packages: AllPackages.filter(name => name !== 'noerrors' && name !== 'noundefined') });
   svgJax = new SVG({ fontCache: 'none' });
   mjDoc = mathjax.document('', { InputJax: texJax, OutputJax: svgJax });
 }
@@ -53,7 +54,7 @@ export function renderTexToSvg(tex: string, display: boolean, mathPreamble = '')
   const key = cacheKey(tex, display, mathPreamble);
   const cached = SVG_CACHE.get(key);
   if (cached) return cached;
-  initMathJax();
+  initMathJax(mathPreamble);
   const shim = COMPAT_MACROS.filter((macro) => macro.test.test(tex)).map((macro) => macro.define).join('\n');
   const source = [shim, mathPreamble, tex].filter(Boolean).join('\n');
   let node: HTMLElement | null = null;
@@ -64,7 +65,7 @@ export function renderTexToSvg(tex: string, display: boolean, mathPreamble = '')
   }
   if (!node) throw new MathRenderError(tex, 'MathJax 未返回结果');
   const svg = node.querySelector('svg');
-  if (!svg) {
+  if (!svg || node.querySelector('[data-mjx-error],[data-mml-node="merror"]')) {
     const errEl = node.querySelector('[data-mjx-error]');
     throw new MathRenderError(tex, errEl?.getAttribute('data-mjx-error') || '未知公式错误');
   }

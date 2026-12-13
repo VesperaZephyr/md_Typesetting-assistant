@@ -1,4 +1,8 @@
 import './style.css';
+import { installProjectTools, projectMarkup } from './projectTools';
+import type { Assets } from './core/project';
+import { personalMacros } from './core/latex';
+import { openLibrary, readBackup, backupData, changedLines, type Snapshot } from './core/library';
 import { convert, type InputFormat, type Platform, type WechatMath } from './core/pipeline';
 import {
   BUILTIN_THEMES, DEFAULT_THEME_NAME, validateTheme,
@@ -9,17 +13,19 @@ import {
 import { richCopy, textCopy } from './core/clipboard';
 import { diagramFilename, wechatClipboardHtml, zhihuClipboardHtml } from './core/exporters';
 import { findText, formatSelection, insertFootnote, replaceAllText, type TextEdit, type TextFormat, type TextMatch } from './core/editorTools';
-import { svgToPng } from './core/mathRender';
+import { renderTexToSvg, svgToPng } from './core/mathRender';
 import { createZip, dataUrlBytes, type ZipEntry } from './core/zip';
 import { sourceLocation, sourceSyncMap, type SourceLocation } from './core/sourceLocation';
-import { createEditorScroll } from './core/editorScroll';
+import { createSourceEditor } from './sourceEditor';
+import { documentOutline, publicationChecks } from './core/workbench';
 import { SAMPLE_DOC } from './sample';
 
 /* ------------------------------------------------------------------ */
 /* 状态                                                                */
 /* ------------------------------------------------------------------ */
 
-interface AppState {
+export interface AppState {
+  assets: Assets;
   content: string;
   inputFormat: InputFormat;
   platform: Platform;
@@ -31,6 +37,8 @@ interface AppState {
   livePreview: boolean;
   themeName: string;
   customThemes: Record<string, Theme>;
+  macroSource: string;
+  fitMath: boolean;
   phoneWidth: boolean;
   syncScroll: boolean;
   activeArticleId: string;
@@ -38,29 +46,32 @@ interface AppState {
   articles: Article[];
 }
 
-type Article = { id: string; title: string } & Pick<AppState,
-  'content' | 'inputFormat' | 'platform' | 'wechatMath' | 'zhihuMath' | 'zhihuPaste'
+export type Article = { id: string; title: string } & Pick<AppState,
+  'assets' | 'content' | 'inputFormat' | 'platform' | 'wechatMath' | 'zhihuMath' | 'zhihuPaste'
   | 'wechatLinkFootnotes' | 'zhihuDemoteH1' | 'themeName'>;
 
 const LS_KEY = 'md2publish.v1';
 const UNTITLED = '未命名文章';
-let storedState: string | null = null;
+let library: Awaited<ReturnType<typeof openLibrary>> | undefined;
+let storageError = '';
+let writes = 0;
+let lastWrite = Promise.resolve(true);
 
 function snapshotArticle(current: AppState): Article {
   const { activeArticleId, articleTitle, content, inputFormat, platform, wechatMath,
     zhihuMath, zhihuPaste, wechatLinkFootnotes, zhihuDemoteH1, themeName } = current;
-  return { id: activeArticleId, title: articleTitle.trim() || UNTITLED, content, inputFormat,
+  return { assets: current.assets, id: activeArticleId, title: articleTitle.trim() || UNTITLED, content, inputFormat,
     platform, wechatMath, zhihuMath, zhihuPaste, wechatLinkFootnotes, zhihuDemoteH1, themeName };
 }
 
 function articleState(article: Article) {
   const { id, title, ...settings } = article;
-  return { ...settings, activeArticleId: id, articleTitle: title };
+  return { ...settings, assets: article.assets ?? {}, activeArticleId: id, articleTitle: title };
 }
 
-function loadState(): AppState {
+function loadState(read = false): AppState {
   const fallback: AppState = {
-    content: SAMPLE_DOC,
+    assets: {}, content: SAMPLE_DOC,
     inputFormat: 'markdown',
     platform: 'wechat',
     wechatMath: 'svg',
@@ -71,6 +82,8 @@ function loadState(): AppState {
     livePreview: true,
     themeName: DEFAULT_THEME_NAME,
     customThemes: {},
+    macroSource: '',
+    fitMath: false,
     phoneWidth: false,
     syncScroll: true,
     activeArticleId: 'initial',
@@ -78,9 +91,9 @@ function loadState(): AppState {
     articles: [],
   };
   try {
-    storedState = localStorage.getItem(LS_KEY);
-    if (storedState) {
-      const saved = JSON.parse(storedState) as Partial<AppState>;
+    const old = read && !library?.initial ? localStorage.getItem(LS_KEY) : null;
+    if (library?.initial || old) {
+      const saved: Partial<AppState> = library?.initial ?? JSON.parse(old!);
       const restored = { ...fallback, ...saved, content: saved.content ?? SAMPLE_DOC };
       const themeNames = new Set([...BUILTIN_THEMES, ...Object.values(restored.customThemes)].map(({ name }) => name));
       if (!themeNames.has(restored.themeName)) restored.themeName = DEFAULT_THEME_NAME;
@@ -93,7 +106,7 @@ function loadState(): AppState {
       return restored;
     }
   } catch {
-    // 仍可使用编辑器和下载源文件。
+    storageError = '原有数据无法读取，已暂停保存';
   }
   fallback.articles = [snapshotArticle(fallback)];
   return fallback;
@@ -108,26 +121,25 @@ function articlesWithCurrent() {
   return state.articles.map((article) => article.id === active.id ? active : article);
 }
 
-function persistState(next: AppState): boolean {
-  try {
-    // 正文已存在文章记录中，避免为当前稿件重复占用存储空间。
-    const { content: _content, articleTitle: _title, ...saved } = next;
-    const raw = JSON.stringify(saved);
-    if (localStorage.getItem(LS_KEY) !== storedState) {
-      showSaveStatus('另一标签页已更新文章。请先下载当前源文件，再刷新页面。', true);
-      return false;
-    }
-    if (raw !== storedState) localStorage.setItem(LS_KEY, raw);
-    storedState = raw;
-    Object.assign(state, next);
-    window.clearTimeout(saveTimer);
-    pendingSourceSave = false;
-    showSaveStatus('已保存到此浏览器');
-    return true;
-  } catch {
-    showSaveStatus('保存失败，请下载源文件以保留修改。', true);
+function persistState(next: AppState, manual = false, imported: Snapshot[] = []): boolean {
+  if (!library || storageError) {
+    showSaveStatus(storageError + '。请先下载源文件或备份，再刷新。', true);
     return false;
   }
+  window.clearTimeout(saveTimer);
+  pendingSourceSave = false;
+  Object.assign(state, next);
+  writes++;
+  showSaveStatus('正在保存…');
+  lastWrite = library.save(next, manual, imported).then(() => true, (error) => {
+    storageError ||= error.message || '保存失败';
+    return false;
+  }).finally(() => {
+    writes--;
+    if (storageError) showSaveStatus(storageError + '。请先下载源文件或备份，再刷新。', true);
+    else if (!writes && !pendingSourceSave) showSaveStatus('已保存到此浏览器');
+  });
+  return true;
 }
 
 function saveState() {
@@ -136,12 +148,22 @@ function saveState() {
 
 function scheduleSourceSave() {
   pendingSourceSave = true;
+  if (!storageError) showSaveStatus('正在编辑…');
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(saveState, 350);
 }
 
-window.addEventListener('pagehide', () => {
+function flushSource() {
   if (pendingSourceSave) saveState();
+}
+window.addEventListener('pagehide', flushSource);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushSource(); });
+window.addEventListener('beforeunload', event => {
+  flushSource();
+  if (writes || pendingSourceSave || storageError) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
 });
 
 function allThemes(): Theme[] {
@@ -161,6 +183,7 @@ function currentTheme(): Theme {
 /* ------------------------------------------------------------------ */
 
 const app = document.getElementById('app')!;
+app.inert = true;
 
 app.innerHTML = `
 <header class="topbar">
@@ -204,6 +227,7 @@ app.innerHTML = `
     <div class="menu-wrap">
       <button id="moreBtn" class="btn ghost">更多 ▾</button>
       <div id="moreMenu" class="menu hidden">
+        <button id="projectBtn">导入工程</button>
         <button data-act="open">打开 .md / .tex 文件…</button>
         <button data-act="saveSource">保存源文件</button>
         <button data-act="downloadHtml">下载 HTML</button>
@@ -216,8 +240,13 @@ app.innerHTML = `
 </header>
 
 <main class="workspace">
+  <aside id="outline" class="pane hidden">
+    <div class="pane-head"><strong>文档大纲</strong><button class="pane-btn" id="hideOutline" aria-label="关闭大纲">✕</button></div>
+    <nav id="outlineItems" aria-label="文档大纲"></nav>
+  </aside>
   <section class="pane editor-pane">
     <div class="pane-head">
+      <button id="toggleOutline" class="pane-btn" aria-expanded="false" aria-controls="outline">☰ 大纲</button>
       <input id="articleTitle" class="article-title" aria-label="文章标题" placeholder="未命名文章" maxlength="120">
       <span class="pane-head-hint" id="inputHint"></span>
     </div>
@@ -228,6 +257,8 @@ app.innerHTML = `
       <button type="button" class="pane-btn" data-format-action="strike">删除线</button>
       <button type="button" class="pane-btn" data-format-action="quote">引用</button>
       <button type="button" class="pane-btn" data-format-action="footnote">脚注</button>
+      <button type="button" class="pane-btn" id="resourcesBtn">图表与资源</button>
+      <button type="button" class="pane-btn" id="mathBtn">数学设置</button>
       <button type="button" class="pane-btn" id="findBtn" aria-controls="findPanel" aria-expanded="false" aria-keyshortcuts="Control+F Control+H">查找替换</button>
     </div>
     <div id="findPanel" class="find-panel hidden" aria-label="查找和替换">
@@ -245,11 +276,9 @@ app.innerHTML = `
         <span id="findStatus" role="status"></span>
       </div>
     </div>
-    <div class="source-editor">
-      <div id="findHighlights" class="find-highlights hidden" aria-hidden="true"></div>
-      <textarea id="editor" spellcheck="false" placeholder="在此粘贴 Markdown 或 LaTeX……"></textarea>
-    </div>
-    <div id="articleSaveStatus" class="statusbar" role="status"></div>
+    <div id="editor" class="source-editor"></div>
+    <div class="statusbar"><span id="articleSaveStatus" role="status"></span>
+      <button class="pane-btn" id="historyBtn">历史版本</button></div>
   </section>
   <section class="pane preview-pane">
     <div class="pane-head">
@@ -262,7 +291,7 @@ app.innerHTML = `
           <input type="checkbox" id="livePreview"> 实时
         </label>
         <button id="refreshBtn" class="pane-btn" title="立即刷新预览（Ctrl+Enter）">刷新</button>
-        <button id="locateBtn" class="pane-btn" title="在预览中定位光标所在段落">定位到当前段</button>
+        <button id="locateBtn" class="pane-btn" title="在预览中定位光标所在段落">定位到当前段</button><span class="reverse-hint">双击预览返回源码</span>
         <label class="pane-check" id="wechatLinkWrap" title="公众号正文不支持外部链接，勾选后转为文末参考链接">
           <input type="checkbox" id="wechatLinkFootnotes"> 外链转引用
         </label>
@@ -274,12 +303,12 @@ app.innerHTML = `
       </div>
     </div>
     <div class="pane-body">
-      <iframe id="preview" class="preview-frame" sandbox="allow-scripts"></iframe>
+      <iframe title="文章预览，双击正文定位源码" id="preview" class="preview-frame" sandbox="allow-scripts"></iframe>
       <pre id="htmlView" class="html-view hidden"></pre>
     </div>
     <div class="statusbar">
       <span id="stats"></span>
-      <button id="warnBtn" class="warn-btn hidden"></button>
+      <button id="warnBtn" class="warn-btn">发布检查</button>
       <button id="copyPlainBtn" class="plain-copy hidden">复制 Markdown 文本</button>
     </div>
   </section>
@@ -490,7 +519,7 @@ app.innerHTML = `
 
 <div id="warnModal" class="modal hidden">
   <div class="modal-card">
-    <div class="modal-head"><span>警告与提示</span><button class="modal-close" id="warnCloseBtn">✕</button></div>
+    <div class="modal-head"><span>发布检查</span><button class="modal-close" id="warnCloseBtn">✕</button></div>
     <div class="modal-body"><ul id="warnList" class="warn-list"></ul></div>
   </div>
 </div>
@@ -505,9 +534,44 @@ app.innerHTML = `
   <div class="modal-body">
     <div class="articles-actions">
       <button id="newArticleBtn" class="btn primary">新建文章</button>
+      <button id="exportLibrary" class="btn ghost">导出备份</button>
+      <button id="importLibrary" class="btn ghost">导入备份</button>
+      <input hidden type="file" accept=".json" id="backupFile">
+      <input id="articleSearch" type="search" placeholder="搜索标题或正文" aria-label="搜索标题或正文">
       <span id="articleDialogStatus" role="status"></span>
     </div>
     <ul id="articleList" class="article-list"></ul>
+  </div>
+</dialog>
+${projectMarkup}
+<dialog id="mathDialog" class="articles-dialog" aria-labelledby="mathHeading">
+  <div class="modal-head"><span id="mathHeading">数学设置</span>
+    <form method="dialog"><button class="modal-close" aria-label="关闭数学设置">✕</button></form>
+  </div>
+  <div class="modal-body">
+    <label for="macroSource"><strong>个人宏库</strong> · 所有文章共用</label>
+    <p>支持 newcommand、renewcommand、DeclareMathOperator 和 def。文章中的同名定义优先。</p>
+    <textarea id="macroSource" spellcheck="false" rows="8"></textarea>
+    <button class="pane-btn" id="macroExample">追加示例</button>
+    <label class="math-fit"><input type="checkbox" id="fitMath"> 超宽行间公式等比缩放</label>
+    <p>关闭时可横向滚动。该设置用于预览和公众号，知乎会重新排版。</p>
+    <div id="mathStatus" role="alert"></div>
+    <button class="btn primary" id="saveMath">保存并应用</button>
+  </div>
+</dialog>
+<dialog id="versionsDialog" class="articles-dialog" aria-labelledby="versionHeading">
+  <div class="modal-head">
+    <span id="versionHeading">历史版本</span>
+    <form method="dialog"><button class="modal-close" aria-label="关闭历史版本">✕</button></form>
+  </div>
+  <div class="modal-body">
+    <div class="articles-actions"><button id="pinVersion" class="btn primary">保存当前版本</button>
+      <span>每篇保留最近 20 个版本</span></div>
+    <p id="versionStatus" role="status"></p>
+    <ul id="versionList" class="article-list"></ul>
+    <label><input type="checkbox" id="compareVersion"> 对比当前正文，折叠相同的开头与结尾</label>
+    <pre id="versionPreview"></pre>
+    <button class="btn primary" id="restoreVersion" disabled>恢复为新文章</button>
   </div>
 </dialog>
 `;
@@ -517,8 +581,7 @@ app.innerHTML = `
 /* ------------------------------------------------------------------ */
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => app.querySelector(sel) as T;
-const editor = $<HTMLTextAreaElement>('#editor');
-const editorScroll = createEditorScroll(editor, () => state.content);
+const editor = createSourceEditor($('#editor'), onSourceChange, () => state.macroSource);
 const preview = $<HTMLIFrameElement>('#preview');
 const htmlView = $<HTMLElement>('#htmlView');
 const themeSel = $<HTMLSelectElement>('#theme');
@@ -557,13 +620,6 @@ let previewArticleId: string | undefined;
 let locationRequest = 0;
 let pendingLocation: (SourceLocation & { id: number }) | null = null;
 
-function revealSourceOffset(offset: number) {
-  const top = editorScroll.topAtOffset(offset);
-  if (top < editor.scrollTop || top > editor.scrollTop + editor.clientHeight - 40) {
-    editor.scrollTop = Math.max(0, top - editor.clientHeight * 0.25);
-  }
-}
-
 interface ScrollPosition { editor: number; preview: number }
 const scrollPositions = new Map<string, ScrollPosition>();
 const scrollKey = (id: string) => 'md2publish.scroll.v1:' + id;
@@ -593,7 +649,7 @@ function rememberScroll(pane: keyof ScrollPosition, top: number) {
 
 function restoreEditorScroll() {
   previewScrollLockUntil = Date.now() + 120;
-  editor.scrollTop = articleScrollPosition().editor;
+  editor.scroll.scrollTop = articleScrollPosition().editor;
 }
 
 /** 注入预览 iframe 的滚动代理：沙箱内回传/接收滚动比例 */
@@ -751,6 +807,15 @@ const PREVIEW_SCROLL_SCRIPT = `<script>
     reportScroll();
   });
   document.addEventListener('scroll', reportScroll, { passive: true });
+  document.addEventListener('dblclick', function (event) {
+    if (event.target.closest('a,button,input')) return;
+    var el = event.target.closest('[data-source-lines],p,li,pre,h1,h2,h3,h4,h5,h6,td,blockquote') || event.target;
+    var source = el.closest('[data-source-lines]');
+    var y = el.getBoundingClientRect().top + scroller().scrollTop;
+    var line = source ? Number(source.dataset.sourceLines.split(':')[0]) : mappedPosition(y, 1);
+    if (line == null) line = navigation.count * y / Math.max(1, scroller().scrollHeight);
+    parent.postMessage({type:'md2-jump', revision:revision, line:Math.round(line)}, '*');
+  });
   document.addEventListener('click', function (event) {
     var diagram = event.target.closest && event.target.closest('button[data-save-diagram],button[data-copy-diagram]');
     if (diagram) {
@@ -771,9 +836,9 @@ const PREVIEW_SCROLL_SCRIPT = `<script>
 function syncPreviewScroll() {
   if (!state.syncScroll || !previewReady || activeTab !== 'preview'
     || previewArticleId !== state.activeArticleId || resultRevision !== conversionRevision) return;
-  const max = editor.scrollHeight - editor.clientHeight;
-  const ratio = max > 0 ? editor.scrollTop / max : 0;
-  const line = ratio > 0 && ratio < 0.999 ? editorScroll.lineAtTop(editor.scrollTop) : undefined;
+  const max = editor.scroll.scrollHeight - editor.scroll.clientHeight;
+  const ratio = max > 0 ? editor.scroll.scrollTop / max : 0;
+  const line = ratio > 0 && ratio < 0.999 ? editor.lineAtTop(editor.scroll.scrollTop) : undefined;
   preview.contentWindow?.postMessage({ type: 'md2-scroll-to', revision: previewRevision, ratio, line }, '*');
 }
 
@@ -794,8 +859,8 @@ function locateInPreview() {
   return true;
 }
 
-editor.addEventListener('scroll', () => {
-  rememberScroll('editor', editor.scrollTop);
+editor.scroll.addEventListener('scroll', () => {
+  rememberScroll('editor', editor.scroll.scrollTop);
   if (!state.syncScroll || Date.now() < previewScrollLockUntil) return;
   if (editorScrollRaf) return;
   editorScrollRaf = requestAnimationFrame(() => {
@@ -811,6 +876,12 @@ window.addEventListener('message', (ev) => {
     type?: string; ratio?: number; top?: number; line?: number; sync?: boolean; revision?: number;
     id?: number; found?: boolean; diagramId?: string; copy?: boolean;
   } | null;
+  if (d?.type === 'md2-jump' && typeof d.line === 'number' && Number.isFinite(d.line)
+    && d.revision === previewRevision && previewArticleId === state.activeArticleId) {
+    if (resultRevision !== conversionRevision) flash(locateBtn, '请先刷新预览');
+    else { previewScrollLockUntil = Date.now() + 400; editor.jump(d.line); }
+    return;
+  }
   if (d?.type === 'md2-diagram' && typeof d.diagramId === 'string') {
     if (d.revision !== previewRevision || resultRevision !== conversionRevision
       || previewArticleId !== state.activeArticleId) return;
@@ -830,9 +901,9 @@ window.addEventListener('message', (ev) => {
   if (!state.syncScroll || !d.sync || resultRevision !== conversionRevision
     || typeof d.ratio !== 'number' || !Number.isFinite(d.ratio)) return;
   previewScrollLockUntil = Date.now() + 120;
-  const max = editor.scrollHeight - editor.clientHeight;
-  if (max > 0) editor.scrollTop = d.ratio > 0 && d.ratio < 0.999 && typeof d.line === 'number' && Number.isFinite(d.line)
-    ? editorScroll.topAtLine(d.line) : d.ratio * max;
+  const max = editor.scroll.scrollHeight - editor.scroll.clientHeight;
+  if (max > 0) editor.scroll.scrollTop = d.ratio > 0 && d.ratio < 0.999 && typeof d.line === 'number' && Number.isFinite(d.line)
+    ? editor.topAtLine(d.line) : d.ratio * max;
 });
 
 async function saveDiagramPng(svg: string, id: string) {
@@ -921,6 +992,7 @@ async function runConvert() {
   runningRevision = revision;
   try {
     const result = await convert(state.content, {
+      assets: state.assets, macroSource: state.macroSource, fitMath: state.fitMath,
       inputFormat: state.inputFormat,
       platform: state.platform,
       theme: currentTheme(),
@@ -932,6 +1004,7 @@ async function runConvert() {
     });
     if (revision !== conversionRevision) return;
     const replacePreview = result.previewHtml !== lastResult?.previewHtml || previewArticleId !== state.activeArticleId;
+    editor.diagnose(result.issues.filter(i => i.error));
     lastResult = result;
     resultRevision = revision;
     lastError = null;
@@ -959,12 +1032,9 @@ async function runConvert() {
     statsEl.textContent = result.stats.chars + ' 字 · ' + result.stats.mathCount + ' 个公式'
       + (result.stats.diagramCount ? ' · ' + result.stats.diagramCount + ' 张交换图' : '');
     statsEl.classList.remove('status-error');
-    if (result.warnings.length) {
-      warnBtn.textContent = `⚠ ${result.warnings.length} 条警告`;
-      warnBtn.classList.remove('hidden');
-    } else {
-      warnBtn.classList.add('hidden');
-    }
+    warnBtn.textContent = '发布检查' + (result.warnings.length ? ' · ' + result.warnings.length : '');
+    warnBtn.classList.toggle('clean', !result.warnings.length);
+    if (checksPending) showChecks();
     copyPlainBtn.classList.toggle('hidden', !(state.platform === 'zhihu' && state.zhihuPaste === 'plain'));
     inputHint.textContent = state.inputFormat === 'latex'
       ? 'LaTeX 子集：公式用 $…$ 或 equation/align/gather 环境'
@@ -979,6 +1049,8 @@ async function runConvert() {
     }
     statsEl.textContent = '转换失败：' + lastError;
     statsEl.classList.add('status-error');
+    errorRevision = revision;
+    if (checksPending) showChecks();
     warnBtn.textContent = '⚠ 转换出错';
     warnBtn.classList.remove('hidden');
   } finally {
@@ -1037,22 +1109,7 @@ function syncControls() {
 /* 事件绑定                                                            */
 /* ------------------------------------------------------------------ */
 
-function applyEditorEdit(edit: TextEdit) {
-  editor.focus({ preventScroll: true });
-  editor.setSelectionRange(edit.start, edit.end);
-  const previous = editor.value;
-  // Use the native editing operation where available so Ctrl+Z can undo a toolbar action.
-  let delivered = false;
-  const markInput = () => { delivered = true; };
-  editor.addEventListener('input', markInput, { once: true });
-  try { document.execCommand('insertText', false, edit.text); } catch { /* fall back below */ }
-  editor.removeEventListener('input', markInput);
-  if (editor.value === previous && previous.slice(edit.start, edit.end) !== edit.text) {
-    editor.setRangeText(edit.text, edit.start, edit.end, 'end');
-  }
-  editor.setSelectionRange(edit.selectionStart, edit.selectionEnd);
-  if (!delivered && editor.value !== previous) editor.dispatchEvent(new Event('input', { bubbles: true }));
-}
+function applyEditorEdit(edit: TextEdit) { editor.edit(edit); }
 
 const noteDialog = $<HTMLDialogElement>('#footnoteDialog');
 const noteText = $<HTMLTextAreaElement>('#footnoteText');
@@ -1086,46 +1143,9 @@ const findQuery = $<HTMLInputElement>('#findQuery');
 const replaceQuery = $<HTMLInputElement>('#replaceQuery');
 const findCase = $<HTMLInputElement>('#findCase');
 const findStatus = $('#findStatus');
-const findHighlights = $('#findHighlights');
+const renderFindHighlights = editor.highlight;
 let findTimer: number | undefined;
 let findCache: { source: string; query: string; matchCase: boolean; matches: TextMatch[] } | undefined;
-let highlightedMatches: TextMatch[] | undefined;
-let activeHighlight: Element | null = null;
-
-function syncFindHighlights() {
-  if (findHighlights.classList.contains('hidden')) return;
-  findHighlights.style.width = editor.clientWidth + 'px';
-  findHighlights.scrollTop = editor.scrollTop;
-  findHighlights.scrollLeft = editor.scrollLeft;
-}
-
-function renderFindHighlights(matches: TextMatch[], active: number) {
-  findHighlights.classList.toggle('hidden', matches.length === 0);
-  if (highlightedMatches !== matches) {
-    const fragment = document.createDocumentFragment();
-    if (matches.length) {
-      let offset = 0;
-      const source = editor.value;
-      for (const match of matches) {
-        const mark = document.createElement('mark');
-        mark.textContent = source.slice(match.start, match.end);
-        fragment.append(source.slice(offset, match.start), mark);
-        offset = match.end;
-      }
-      fragment.append(source.slice(offset), '\u200b');
-    }
-    findHighlights.replaceChildren(fragment);
-    highlightedMatches = matches;
-  }
-  activeHighlight?.classList.remove('current-match');
-  activeHighlight = active >= 0 ? findHighlights.children.item(active) : null;
-  activeHighlight?.classList.add('current-match');
-  syncFindHighlights();
-}
-
-editor.addEventListener('scroll', syncFindHighlights, { passive: true });
-new ResizeObserver(syncFindHighlights).observe(editor);
-
 function currentMatches(): TextMatch[] {
   const source = editor.value;
   const query = findQuery.value;
@@ -1146,7 +1166,6 @@ function showMatchStatus(matches: TextMatch[]) {
 
 function selectMatch(match: TextMatch) {
   editor.setSelectionRange(match.start, match.end);
-  revealSourceOffset(match.start);
 }
 
 function moveMatch(backward = false, includeCurrent = false) {
@@ -1184,7 +1203,7 @@ function closeFind() {
   renderFindHighlights([], -1);
   findPanel.classList.add('hidden');
   $('#findBtn').setAttribute('aria-expanded', 'false');
-  editor.focus({ preventScroll: true });
+  editor.focus();
 }
 
 $('#findBtn').addEventListener('click', openFind);
@@ -1230,7 +1249,8 @@ $('#replaceAll').addEventListener('click', () => {
 function openArticle(article: Article, articles: Article[]) {
   if (!persistState({ ...state, ...articleState(article), articles })) return;
   if (articlesDialog.open) articlesDialog.close();
-  editor.value = state.content;
+  editor.load(state.content, state.inputFormat === 'latex');
+  refreshOutline();
   if (!findPanel.classList.contains('hidden')) showMatchStatus(currentMatches());
   pendingLocation = null;
   locationRequest++;
@@ -1243,19 +1263,27 @@ function openArticle(article: Article, articles: Article[]) {
   if (!article.content && article.title === UNTITLED) articleTitle.select();
 }
 
+function newArticleId() {
+  return Date.now() + '-' + Math.random().toString(36).slice(2);
+}
+
 function createArticle(title = UNTITLED, content = '', inputFormat: InputFormat = 'markdown'): Article {
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  return { ...snapshotArticle(state), id, title, content, inputFormat };
+  const id = newArticleId();
+  return { ...snapshotArticle(state), assets: {}, id, title, content, inputFormat };
 }
 
 function addArticle(article: Article) {
   openArticle(article, [article, ...articlesWithCurrent()]);
 }
 
+const articleSearch = $<HTMLInputElement>('#articleSearch');
+articleSearch.oninput = renderArticleList;
 function renderArticleList() {
   const list = $('#articleList');
   list.replaceChildren();
+  const query = articleSearch.value.trim().toLowerCase();
   for (const article of articlesWithCurrent()) {
+    if (query && !article.title.toLowerCase().includes(query) && !article.content.toLowerCase().includes(query)) continue;
     const row = document.createElement('li');
     const open = document.createElement('button');
     open.type = 'button';
@@ -1275,7 +1303,7 @@ function renderArticleList() {
     remove.textContent = '删除';
     remove.setAttribute('aria-label', `删除 ${article.title}`);
     remove.addEventListener('click', () => {
-      if (!window.confirm(`确定删除「${article.title}」吗？删除后无法恢复。`)) return;
+      if (!window.confirm(`确定删除「${article.title}」吗？其历史版本也会一并删除，无法恢复。`)) return;
       const remaining = articlesWithCurrent().filter(({ id }) => id !== article.id);
       if (active) {
         if (!remaining.length) remaining.push(createArticle());
@@ -1285,28 +1313,197 @@ function renderArticleList() {
         $('#newArticleBtn').focus();
       }
     });
-    row.append(open, format, remove);
+    const duplicate = document.createElement('button');
+    duplicate.className = 'pane-btn';
+    duplicate.textContent = '副本';
+    duplicate.onclick = () => addArticle({ ...article, id: newArticleId(), title: article.title.slice(0, 116) + '（副本）' });
+    row.append(open, format, duplicate, remove);
     list.append(row);
   }
+  if (!list.childElementCount) list.textContent = '没有匹配的文章';
 }
 
+const mathDialog = $<HTMLDialogElement>('#mathDialog');
+const macroSource = $<HTMLTextAreaElement>('#macroSource');
+const fitMath = $<HTMLInputElement>('#fitMath');
+const exampleMacros = String.raw`\newcommand{\RR}{\mathbb{R}}
+\newcommand{\normOf}[1]{\left\lVert #1 \right\rVert}
+\DeclareMathOperator{\rankOf}{rank}`;
+macroSource.placeholder = exampleMacros;
+$('#mathBtn').onclick = () => {
+  macroSource.value = state.macroSource;
+  fitMath.checked = state.fitMath;
+  $('#mathStatus').textContent = '';
+  mathDialog.showModal();
+};
+$('#macroExample').onclick = () => {
+  macroSource.value = [macroSource.value.trim(), exampleMacros].filter(Boolean).join('\n');
+  macroSource.focus();
+};
+$('#saveMath').onclick = async () => {
+  const source = macroSource.value.trim();
+  try {
+    const macros = personalMacros(source);
+    if (macros.length) renderTexToSvg('x', false, macros.map(m => m.def).join('\n'));
+    const previous = { macroSource: state.macroSource, fitMath: state.fitMath };
+    if (!persistState({ ...state, articles: articlesWithCurrent(), macroSource: source, fitMath: fitMath.checked }) || !await lastWrite) {
+      Object.assign(state, previous);
+      $('#mathStatus').textContent = storageError;
+      return;
+    }
+    mathDialog.close();
+    void runConvert();
+  } catch (error) {
+    $('#mathStatus').textContent = error instanceof Error ? error.message : '宏定义有误';
+  }
+};
+
+const versionsDialog = $<HTMLDialogElement>('#versionsDialog');
+const restoreVersion = $<HTMLButtonElement>('#restoreVersion');
+const compareVersion = $<HTMLInputElement>('#compareVersion');
+function previewVersion(article: Article) {
+  const preview = $('#versionPreview');
+  preview.scrollTop = 0;
+  if (!compareVersion.checked) {
+    preview.textContent = article.title + '\n\n' + article.content;
+    return;
+  }
+  if (article.content === state.content) {
+    preview.textContent = '正文完全相同';
+    return;
+  }
+  const diff = changedLines(article.content, state.content);
+  preview.textContent = '从第 ' + diff.start + ' 行起的变更范围\n';
+  for (const [side, lines] of [['历史版本', diff.before], ['当前稿件', diff.after]] as const) {
+    const part = document.createElement('span');
+    part.textContent = side + ' · ' + lines.length + ' 行\n' + lines.join('\n');
+    preview.append(part);
+  }
+}
+const pinVersion = $<HTMLButtonElement>('#pinVersion');
+let historyRequest = 0;
+async function showVersions(pin = false) {
+  const request = ++historyRequest;
+  const id = state.activeArticleId;
+  const list = $('#versionList');
+  const status = $('#versionStatus');
+  list.replaceChildren();
+  $('#versionPreview').textContent = '';
+  restoreVersion.disabled = true;
+  pinVersion.disabled = true;
+  status.textContent = '正在读取…';
+  if (!versionsDialog.open) versionsDialog.showModal();
+  try {
+    if (pin) persistState({ ...state, articles: articlesWithCurrent() }, true);
+    else flushSource();
+    await lastWrite;
+    if (!library || storageError) throw new Error(storageError);
+    const versions = (await library.versions(id)).reverse();
+    if (request !== historyRequest || id !== state.activeArticleId) return;
+    status.textContent = versions.length ? '选择版本预览源码，恢复时会保留原稿。' : '还没有历史版本。可以先保存当前版本。';
+    for (const { article, time, manual } of versions) {
+      const li = document.createElement('li');
+      const button = document.createElement('button');
+      button.className = 'article-open';
+      button.textContent = new Date(time).toLocaleString() + (manual ? ' · 手动' : ' · 自动') + ' · ' + article.content.length + ' 字符';
+      button.onclick = () => {
+        list.querySelector('[aria-current]')?.removeAttribute('aria-current');
+        button.setAttribute('aria-current', 'true');
+        previewVersion(article);
+        compareVersion.onchange = () => previewVersion(article);
+        restoreVersion.disabled = false;
+        restoreVersion.onclick = () => {
+          if (storageError) { status.textContent = storageError; return; }
+          versionsDialog.close();
+          addArticle({ ...article, id: newArticleId(), title: article.title.slice(0, 116) + '（恢复）' });
+        };
+      };
+      li.append(button);
+      list.append(li);
+      if (list.childElementCount === 1) button.click();
+    }
+  } catch (err) {
+    status.textContent = err instanceof Error ? err.message : '历史版本读取失败';
+  } finally {
+    if (request === historyRequest) pinVersion.disabled = !!storageError;
+  }
+}
+$('#historyBtn').onclick = () => void showVersions();
+pinVersion.onclick = () => void showVersions(true);
+versionsDialog.onclose = () => {
+  historyRequest++;
+  $('#versionList').replaceChildren();
+  $('#versionPreview').textContent = '';
+  restoreVersion.onclick = null;
+  compareVersion.onchange = null;
+  compareVersion.checked = false;
+};
+
+$('#exportLibrary').onclick = async () => {
+  flushSource();
+  await lastWrite;
+  const articles = articlesWithCurrent();
+  const ids = new Set(articles.map(a => a.id));
+  let versions: Snapshot[] = [];
+  try {
+    if (!library) throw new Error();
+    versions = (await library.versions()).filter(v => ids.has(v.article.id));
+  } catch {
+    if (!confirm('历史版本读取失败。仍要备份当前文章与自定义主题吗？')) return;
+  }
+  const data = backupData(articles, state.customThemes, versions, state.macroSource);
+  download(JSON.stringify(data), 'md2publish-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
+};
+const backupFile = $<HTMLInputElement>('#backupFile');
+$('#importLibrary').onclick = () => backupFile.click();
+backupFile.onchange = async () => {
+  const file = backupFile.files?.[0];
+  backupFile.value = '';
+  if (!file) return;
+  try {
+    const data = readBackup(await file.text(), state.customThemes, newArticleId);
+    if (!confirm('将新增 ' + data.articles.length + ' 篇文章和 ' + data.versions.length + ' 个历史版本。现有文章将保留。继续导入吗？')) return;
+    const useMacros = data.macroSource && data.macroSource !== state.macroSource
+      && confirm('备份包含个人宏库。是否同时应用到所有文章？取消则保留本机宏库，仅导入文章、历史和主题。');
+    const next = { ...state, macroSource: useMacros ? data.macroSource : state.macroSource, customThemes: data.customThemes, articles: [...data.articles, ...articlesWithCurrent()] };
+    const prior = { macroSource: state.macroSource, articles: state.articles, customThemes: state.customThemes };
+    if (!persistState(next, false, data.versions)) return;
+    if (!await lastWrite) {
+      Object.assign(state, prior);
+      renderArticleList();
+      return;
+    }
+    if (useMacros) void runConvert();
+    refreshThemeOptions();
+    articleSearch.value = '';
+    renderArticleList();
+    $('#articleDialogStatus').textContent = '已导入 ' + data.articles.length + ' 篇文章';
+  } catch {
+    $('#articleDialogStatus').textContent = '导入失败，请选择排版助手导出的完整 JSON 备份。';
+  }
+};
+
 $('#articlesBtn').addEventListener('click', () => {
+  articleSearch.value = '';
   renderArticleList();
   articlesDialog.showModal();
 });
 $('#newArticleBtn').addEventListener('click', () => addArticle(createArticle()));
 articleTitle.addEventListener('input', () => {
   state.articleTitle = articleTitle.value;
-  saveState();
+  scheduleSourceSave();
 });
 
-editor.addEventListener('input', () => {
+function onSourceChange() {
+  window.clearTimeout(outlineTimer);
+  outlineTimer = window.setTimeout(refreshOutline, 250);
+  warnBtn.classList.remove('clean');
+  warnBtn.textContent = '发布检查 · 待更新';
   state.content = editor.value;
   pendingLocation = null;
   locationRequest++;
   conversionRevision++;
   if (!findPanel.classList.contains('hidden')) {
-    renderFindHighlights([], -1);
     window.clearTimeout(findTimer);
     findTimer = window.setTimeout(() => showMatchStatus(currentMatches()), 150);
   }
@@ -1316,10 +1513,12 @@ editor.addEventListener('input', () => {
   } else {
     $<HTMLButtonElement>('#refreshBtn').classList.add('stale');
   }
-});
+}
 
 $<HTMLSelectElement>('#format').addEventListener('change', (e) => {
   state.inputFormat = (e.target as HTMLSelectElement).value as InputFormat;
+  editor.setLanguage(state.inputFormat === 'latex');
+  refreshOutline();
   saveState();
   runConvert();
 });
@@ -1495,8 +1694,12 @@ moreMenu.addEventListener('click', async (e) => {
   if (act === 'saveDiagrams') void saveAllDiagrams();
   if (act === 'loadSample') addArticle(createArticle('示例文章', SAMPLE_DOC));
   if (act === 'clear') {
-    if (!window.confirm('确定要清空当前内容吗？此操作不可撤销。')) return;
-    editor.value = '';
+    if (!window.confirm('清空前会保存一个历史版本。确定清空正文吗？')) return;
+    const originalId = state.activeArticleId, originalText = state.content;
+    if (state.content && (!persistState({ ...state, articles: articlesWithCurrent() }, true) || !await lastWrite)) return;
+    if (state.activeArticleId !== originalId || state.content !== originalText) return;
+    editor.load('', state.inputFormat === 'latex');
+    refreshOutline();
     state.content = '';
     if (!findPanel.classList.contains('hidden')) showMatchStatus(currentMatches());
     saveState();
@@ -1527,14 +1730,15 @@ document.addEventListener('drop', async (e) => {
   const file = e.dataTransfer?.files?.[0];
   if (!file) return;
   e.preventDefault();
-  await loadFile(file);
+  if (!app.inert && !app.querySelector('dialog[open]') && !versionsDialog.open && !articlesDialog.open) await loadFile(file);
 });
 
 /* 快捷键：Ctrl+S 保存、Ctrl+Shift+C 复制、Ctrl+O 打开、Ctrl+Enter 刷新 */
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  if (!mod) return;
+  if (!mod || $('#projectDialog').hasAttribute('open') || mathDialog.open || versionsDialog.open || articlesDialog.open || app.inert) return;
   const key = e.key.toLowerCase();
+  if ((key === 'enter' || key === 'f' || key === 'h') && !noteDialog.open && !articlesDialog.open) e.stopPropagation();
   if (key === 's') {
     e.preventDefault();
     saveSource();
@@ -1552,7 +1756,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     runConvert();
   }
-});
+}, true);
 
 function saveSource() {
   if (state.inputFormat === 'latex') download(state.content, fileName('tex'), 'text/plain');
@@ -1580,20 +1784,79 @@ function download(content: string, name: string, mime: string) {
 }
 
 /* 警告弹窗 */
-warnBtn.addEventListener('click', () => {
+const outline = $('#outline');
+let outlineTimer: number | undefined;
+function refreshOutline() {
+  if (outline.classList.contains('hidden')) return;
+  const nav = $('#outlineItems');
+  const entries = documentOutline(editor.value, state.inputFormat === 'latex');
+  nav.replaceChildren();
+  if (!entries.length) nav.textContent = '添加标题或定理后，即可在这里跳转。';
+  for (const item of entries) {
+    const button = document.createElement('button');
+    button.style.paddingLeft = 10 + (item.depth - 1) * 12 + 'px';
+    button.textContent = item.title;
+    button.title = item.title + ' · 第 ' + (item.line + 1) + ' 行';
+    button.onclick = () => {
+      if (matchMedia('(max-width: 1100px)').matches) setOutline(false);
+      editor.jump(item.line);
+      locateBtn.click();
+    };
+    nav.append(button);
+  }
+}
+function setOutline(open: boolean) {
+  outline.classList.toggle('hidden', !open);
+  $('.workspace').classList.toggle('with-outline', open);
+  $('#toggleOutline').setAttribute('aria-expanded', String(open));
+  refreshOutline();
+}
+$('#toggleOutline').onclick = () => setOutline(outline.classList.contains('hidden'));
+$('#hideOutline').onclick = () => setOutline(false);
+matchMedia('(max-width: 1100px)').addEventListener('change', event => {
+  if (event.matches) setOutline(false);
+});
+
+
+let checksPending = false, errorRevision = -1;
+warnBtn.onclick = () => {
+  if (resultRevision === conversionRevision || errorRevision === conversionRevision) showChecks();
+  else { checksPending = true; void runConvert(); }
+};
+function showChecks() {
+  checksPending = false;
   const list = $('#warnList');
-  list.innerHTML = '';
-  const items = [
-    ...(lastError ? ['转换失败：' + lastError] : []),
-    ...(lastResult?.warnings || []),
-  ];
-  for (const w of items) {
+  list.replaceChildren();
+  const revision = conversionRevision;
+  const checks = publicationChecks(state.content, lastError ? ['转换失败：' + lastError] : lastResult?.warnings || []);
+  const platform = state.platform === 'wechat' ? '公众号' : '知乎';
+  const summary = document.createElement('li');
+  summary.textContent = platform + ' · ' + (checks.length ? checks.filter(c => !c.info).length + ' 项需核对，' +
+    checks.filter(c => c.info).length + ' 条提示' : '本次转换未发现警告。粘贴后请核对平台显示效果。');
+  list.append(summary);
+  for (const check of checks.sort((a,b) => Number(a.info) - Number(b.info))) {
     const li = document.createElement('li');
-    li.textContent = w;
-    list.appendChild(li);
+    li.textContent = (check.info ? '提示 · ' : '') + check.message;
+    const hits = lastError ? [] : lastResult?.issues.filter(i => i.message === check.message) ?? [];
+    const widths = new Map(hits.map(i => [i.line, i.width]));
+    if (hits[0]?.width) li.textContent = hits.length + ' 处' + check.message;
+    const targets = hits.length ? widths.keys() : check.targets;
+    for (const line of targets) {
+      const button = document.createElement('button');
+      button.className = 'pane-btn';
+      const width = widths.get(line);
+      button.textContent = '第 ' + (line + 1) + ' 行' + (width ? ' · 约 ' + width + ' px' : '');
+      button.onclick = () => {
+        warnModal.classList.add('hidden');
+        if (revision === conversionRevision) editor.jump(line);
+        else warnBtn.click();
+      };
+      li.append(' ', button);
+    }
+    list.append(li);
   }
   warnModal.classList.remove('hidden');
-});
+}
 $('#warnCloseBtn').addEventListener('click', () => warnModal.classList.add('hidden'));
 
 /* ------------------------------------------------------------------ */
@@ -2000,9 +2263,32 @@ $('#themeDeleteBtn').addEventListener('click', () => {
 /* 启动                                                                */
 /* ------------------------------------------------------------------ */
 
-editor.value = state.content;
-articleTitle.value = state.articleTitle;
-syncControls();
-restoreEditorScroll();
-saveState();
-runConvert();
+installProjectTools({
+  state, editor,
+  result: () => resultForExport($('#resourcesBtn')),
+  importArticle(title, content, format, assets) {
+    addArticle({ ...createArticle(title, content, format), assets });
+  },
+  changeAssets(assets) {
+    state.assets = assets;
+    saveState();
+    void runConvert();
+  },
+  error: () => storageError,
+});
+async function start() {
+  try { library = await openLibrary(); }
+  catch { storageError = '无法打开文章库，当前仅能临时编辑'; }
+  Object.assign(state, loadState(true));
+  editor.load(state.content, state.inputFormat === 'latex');
+  setOutline(matchMedia('(min-width: 1350px)').matches);
+  articleTitle.value = state.articleTitle;
+  syncControls();
+  restoreEditorScroll();
+  if (!library?.initial || storageError) saveState();
+  else showSaveStatus('已保存到此浏览器');
+  if (library) library.initial = null;
+  app.inert = false;
+  runConvert();
+}
+void start();

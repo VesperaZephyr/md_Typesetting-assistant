@@ -122,7 +122,7 @@ export interface MathMacro {
 }
 
 /** 收集 \newcommand / \DeclareMathOperator / \def 为数学宏，返回清理后的文本。 */
-function collectMacros(s: string): { text: string; macros: MathMacro[] } {
+export function collectMacros(s: string): { text: string; macros: MathMacro[] } {
   const macros: MathMacro[] = [];
   let out = s;
   let guard = 0;
@@ -175,28 +175,62 @@ function collectMacros(s: string): { text: string; macros: MathMacro[] } {
   return { text: out, macros };
 }
 
-/**
- * 知乎公式（图片 / $…$ 文本）走的是知乎自己的渲染，不认识 \newcommand。
- * 零参数宏做文本展开；带参数宏无法安全展开，返回名字让调用方警告。
- */
-export function expandZeroArgMacros(tex: string, macros: MathMacro[]): { tex: string; usedArgMacros: string[] } {
-  if (!macros.length) return { tex, usedArgMacros: [] };
-  let out = tex;
-  const zero = macros.filter((m) => m.numArgs === 0);
-  const withArgs = macros.filter((m) => m.numArgs > 0).map((m) => m.name);
-  for (let pass = 0; pass < 10; pass++) {
-    let changed = false;
-    for (const m of zero) {
-      const re = new RegExp(m.name.replace(/\\/, '\\\\') + '(?![A-Za-z])', 'g');
-      if (re.test(out)) {
-        out = out.replace(new RegExp(m.name.replace(/\\/, '\\\\') + '(?![A-Za-z])', 'g'), m.body);
-        changed = true;
-      }
-    }
-    if (!changed) break;
+export function personalMacros(source: string) {
+  const { macros, text } = collectMacros(source.replace(/(?<!\\)%[^\n]*/g, ''));
+  if (text.trim()) throw new Error('无法识别宏定义：' + text.trim().slice(0, 48));
+  const names = new Set<string>();
+  for (const m of macros) {
+    if (!/^\\[a-zA-Z]+$/.test(m.name) || m.numArgs > 9) throw new Error('宏名称或参数数量无效：' + m.name);
+    if (names.has(m.name)) throw new Error('宏名重复：' + m.name);
+    names.add(m.name);
   }
-  const usedArg = withArgs.filter((n) => new RegExp(n.replace(/\\/, '\\\\') + '(?![A-Za-z])').test(out));
-  return { tex: out, usedArgMacros: usedArg };
+  return macros;
+}
+
+/** Only expand ordinary braced arguments. Bound recursive and exponentially growing definitions. */
+export function expandZhihuMacros(tex: string, macros: MathMacro[]) {
+  const defs = new Map(macros.map(m => [m.name, m]));
+  const unresolved = new Set<string>();
+  let remaining = 2048;
+  function expand(input: string, depth: number): string {
+    const command = /\\(?:[A-Za-z@]+|.)/g;
+    let result = '', start = 0, match;
+    while ((match = command.exec(input))) {
+      const m = defs.get(match[0]);
+      if (!m) continue;
+      const args: string[] = [];
+      let end = command.lastIndex;
+      const ordinary = !/^\s*\\(?:newcommand|renewcommand)\{[^}]+\}\[\d+\]\[/.test(m.def)
+        && (!m.def.startsWith('\\def') || m.def.startsWith('\\def' + m.name +
+          Array.from({length: Math.min(m.numArgs,9)}, (_, i) => '#' + (i+1)).join('') + '{'));
+      if (ordinary && m.numArgs <= 9) {
+        for (let k = 0; k < m.numArgs; k++) {
+          const arg = readArg(input, end);
+          if (!arg) break;
+          args.push(arg[0]);
+          end = arg[1];
+        }
+      }
+      if (!ordinary || args.length !== m.numArgs || depth >= 12 || --remaining < 0) {
+        unresolved.add(m.name);
+        continue;
+      }
+      let budget = 65536;
+      const body = m.def.startsWith('\\DeclareMathOperator') ? '\\operatorname{' + m.body + '}' : m.body;
+      const value = body.replace(/#([1-9])/g, (token, n) => {
+        const arg = args[Number(n) - 1] ?? token;
+        budget -= arg.length;
+        return budget < 0 ? '' : arg;
+      });
+      if (budget < 0 || value.length > 65536) { unresolved.add(m.name); continue; }
+      const expanded = expand(value, depth + 1);
+      if (result.length + expanded.length > 65536) { unresolved.add(m.name); break; }
+      result += input.slice(start, match.index) + expanded;
+      start = command.lastIndex = end;
+    }
+    return result + input.slice(start);
+  }
+  return { tex: macros.length ? expand(tex, 0) : tex, usedArgMacros: [...unresolved] };
 }
 
 export function latexToMarkdown(src: string): LatexResult {
@@ -979,7 +1013,7 @@ function convertFigures(s: string, warnings: string[]): string {
   return s.replace(re, (_m, _opt: string | undefined, body: string) => {
     const img = /\\includegraphics(\[[^\]]*\])?\{([^{}]*)\}/.exec(body);
     const cap = /\\caption(\[[^\]]*\])?\{([^{}]*)\}/.exec(body);
-    const path = img ? img[2]!.trim() : '';
+    const path = img ? img[2]!.trim().replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29') : '';
     const alt = cap ? cap[2]!.trim() : '';
     if (!img) {
       warn(warnings, '插图', 'figure 环境中没有 \\includegraphics，已跳过');

@@ -19,6 +19,7 @@ export interface MathSeg {
   display: boolean;
   /** 原始定界符，用于纯文本还原 */
   raw: string;
+  offset?: number;
   diagram?: 'tikzcd' | 'tikzpicture';
 }
 
@@ -51,7 +52,7 @@ export function extractMath(src: string): { text: string; segs: MathSeg[] } {
   const addSeg = (tex: string, display: boolean, raw: string) => {
     const placeholder = `@@MATH${segs.length}@@`;
     const diagram = /^\\begin\{(tikzcd|tikzpicture)\}/.exec(tex)?.[1] as MathSeg['diagram'];
-    segs.push({ placeholder, tex, display: display || Boolean(diagram), raw, diagram });
+    segs.push({ offset: i, placeholder, tex, display: display || Boolean(diagram), raw, diagram });
     out += placeholder;
   };
 
