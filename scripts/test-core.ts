@@ -451,12 +451,33 @@ console.log('\n[主题系统]');
   check('实色徽章 H2', t.styles.h2!.includes('#ef7060') && t.styles.h2!.includes('border-radius:4px'));
   check('两端对齐', t.styles.root!.includes('justify'));
   check('主题可校验', validateTheme(t) === null);
-  check('保留 15 套 mdnice 与 4 套奇幻主题', BUILTIN_THEMES.length === 19
-    && BUILTIN_THEMES.filter((theme) => theme.category === 'mdnice').length === 15
-    && BUILTIN_THEMES.filter((theme) => theme.category === 'fantasy').length === 4);
-  check('奇幻主题保留各自的正文和手写标题样式', BUILTIN_THEMES.filter((theme) => theme.category === 'fantasy').every(
-    (theme) => validateTheme(theme) === null && theme.styles.root?.includes('line-height:1.9')
-      && theme.styles.h3?.includes('position:relative')));
+  check('阅读主题保留楷体与仿宋', BUILTIN_THEMES.filter(t => t.category === 'reading').length === 4
+    && BUILTIN_THEMES.find(t => t.name === '朱笔小笺')!.styles.root.includes('KaiTi')
+    && BUILTIN_THEMES.find(t => t.name === '仿宋札记')!.styles.root.includes('FangSong'));
+  check('三类主题均可用且名称唯一', new Set(BUILTIN_THEMES.map(t => t.name)).size === 12 &&
+    BUILTIN_THEMES.filter(t => t.category === 'world').length === 4 &&
+    BUILTIN_THEMES.filter(t => t.category === 'art').length === 4 && BUILTIN_THEMES.every(t => !validateTheme(t)));
+  check('西文优先，中文回退到楷体', BUILTIN_THEMES.find(t => t.name === '月桂手抄本')!.styles.root.includes('"Times New Roman", KaiTi'));
+}
+
+{
+  const source = String.raw`\begin{theorem}\label{t}甲\end{theorem}
+\begin{lemma}[有限测度空间上的代数等式]\label{l}乙\end{lemma}
+\begin{proof}略。\end{proof}
+\begin{theorem*}略。\end{theorem*}
+\begin{definition}\label{d}丙\end{definition}
+\begin{example}\label{e}丁\end{example}
+见\autoref{l}和\autoref{e}。`;
+  const shared = md.render(latexToMarkdown(source).markdown);
+  check('默认共用编号，副标题在同一个标签里', shared.includes('<strong>引理 2（有限测度空间上的代数等式）</strong>') && shared.includes('>引理 2</a>'), shared);
+  check('证明、星号环境不计数', shared.includes('>例 4</a>') && shared.includes('定义 3'));
+  const separate = latexToMarkdown(source, { mode:'separate', groups:'' }).markdown;
+  check('按环境分别计数', separate.includes('引理 1') && separate.includes('定义 1') && separate.includes('>例 1</a>'));
+  const grouped = latexToMarkdown(source, { mode:'groups', groups:'theorem lemma\ndefinition,example' }).markdown;
+  check('两组独立编号且引用一致', grouped.includes('>引理 2</a>') && grouped.includes('定义 1') && grouped.includes('>例 2</a>'));
+  const custom = latexToMarkdown(String.raw`\newtheorem{thm}{定理}[section]\newtheorem{lem}[thm]{引理}
+\section{节}\begin{thm}甲\end{thm}\begin{lem}乙\end{lem}\begin{example}丙\end{example}`, {mode:'source',groups:''}).markdown;
+  check('按原稿共享计数器和分节', custom.includes('定理 1.1') && custom.includes('引理 1.2') && custom.includes('例 1'));
 }
 
 import { documentOutline, publicationChecks } from '../src/core/workbench';

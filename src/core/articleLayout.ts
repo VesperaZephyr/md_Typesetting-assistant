@@ -1,3 +1,5 @@
+import type { Theme } from './themes';
+import { fontStack } from './typography';
 import type { MathSeg } from './mathExtract';
 
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -56,16 +58,54 @@ const CARD_COLORS = new Map([
   ['remark', '#667085'], ['note', '#667085'],
 ]);
 
-export function styleTheoremCards(root: DocumentFragment) {
-  for (const card of root.querySelectorAll<HTMLElement>('blockquote[data-latex-theorem]')) {
-    const kind = card.dataset.latexTheorem ?? '';
-    const color = CARD_COLORS.get(kind) ?? '#3f67c5';
+const cardTitles = new Map(Object.entries({
+  定义:'definition', 定理:'theorem', 引理:'lemma', 命题:'proposition', 推论:'corollary',
+  公理:'axiom', 问题:'question', 例:'example', 评注:'remark', 证明:'proof', 注意:'note',
+}));
+
+export function styleTheoremCards(root: DocumentFragment, theme: Theme) {
+  const cfg = theme.visualConfig;
+  const mode = cfg?.cardStyle ?? 'classic';
+  for (const card of root.querySelectorAll<HTMLElement>('blockquote')) {
+    const heading = card.querySelector<HTMLElement>(':scope > p:first-child > strong:first-child');
+    const label = heading?.textContent?.trim().match(/^(定义|定理|引理|命题|推论|公理|问题|例|评注|证明|注意)(?=$|[\s\d.（(:：])/u);
+    const kind = card.dataset.latexTheorem || (mode !== 'classic' && label && cardTitles.get(label[1]));
+    if (!kind) continue;
+    const color = CARD_COLORS.get(kind) ?? '#526171';
+    if (mode !== 'classic' && cfg) {
+      const proof = kind === 'proof';
+      const accent = mode === 'grid' ? color : cfg.primaryColor;
+      const grid = mode === 'grid' && !proof;
+      card.style.cssText = 'margin:1.55em 0;border:0;color:' + cfg.textColor + ';font-family:' + fontStack(cfg.fontFamily, cfg.westernFont) + ';';
+      if (grid) {
+        card.style.cssText += 'padding:.05em 1em .65em;border-radius:5px;background-color:' + color + '0e;'
+          + 'background-image:linear-gradient(110deg,white -30%,transparent 98%),linear-gradient(' + color
+          + '0c 1px,transparent 1px),linear-gradient(90deg,' + color + '0c 1px,transparent 1px);'
+          + 'background-size:100% 100%,14px 14px,14px 14px;';
+      } else if (mode === 'rule') {
+        card.style.cssText += 'border-left:2px solid ' + accent + ';padding:.05em 0 .05em 1em;';
+      } else if (mode === 'tint' && !proof) {
+        card.style.cssText += 'padding:.5em 1em;background:' + accent + '0d;';
+      } else if (proof && mode !== 'plain') {
+        card.style.cssText += 'padding:.4em .95em;border:1px dashed #bdc3c8;';
+      }
+      for (const para of card.querySelectorAll<HTMLElement>(':scope > p')) {
+        para.style.cssText += ';margin:.48em 0;text-indent:0;color:inherit;';
+      }
+      if (heading) {
+        heading.style.cssText = 'font-weight:700;color:' + accent + ';font-family:' + fontStack(cfg.headingFont, cfg.westernFont) + ';margin-right:.35em;';
+        if (grid) {
+          heading.style.cssText += 'background:' + color + '1a;padding:.18em .6em;border-radius:4px;font-size:.93em;display:inline-block;';
+          heading.parentElement!.style.marginTop = '-.85em';
+        }
+      }
+      continue;
+    }
     card.style.padding = '0.85em 1em';
     card.style.border = '1px solid ' + color + '66';
     card.style.borderLeftWidth = '4px';
     card.style.borderRadius = '8px';
     card.style.backgroundColor = color + '12';
-    const heading = card.querySelector<HTMLElement>(':scope > p:first-child > strong:first-child');
     if (heading) {
       heading.style.color = '#fff';
       heading.style.backgroundColor = color;

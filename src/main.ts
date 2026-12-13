@@ -1,12 +1,15 @@
 import './style.css';
+import { ornaments, type Ornament } from './core/ornaments';
+import { fonts, fontStack, westernFonts, type WesternFont, type TextFace, type CardStyle } from './core/typography';
+import { styleTheoremCards } from './core/articleLayout';
 import { installProjectTools, projectMarkup } from './projectTools';
 import type { Assets } from './core/project';
-import { personalMacros } from './core/latex';
+import { personalMacros, defaultNumbering, counterGroups, type Numbering } from './core/latex';
 import { openLibrary, readBackup, backupData, changedLines, type Snapshot } from './core/library';
 import { convert, type InputFormat, type Platform, type WechatMath } from './core/pipeline';
 import {
   BUILTIN_THEMES, DEFAULT_THEME_NAME, validateTheme,
-  buildThemeFromVisualConfig, extractVisualConfig, applyThemeStyles,
+  customizeTheme, extractVisualConfig, applyThemeStyles,
   type Theme, type ThemeVisualConfig, type FontFamilyType, type H2StyleType,
   type BlockquoteStyleType, type TableStyleType, type StrongStyleType, type CodeThemeType,
 } from './core/themes';
@@ -37,6 +40,7 @@ export interface AppState {
   livePreview: boolean;
   themeName: string;
   customThemes: Record<string, Theme>;
+  numbering: Numbering;
   macroSource: string;
   fitMath: boolean;
   phoneWidth: boolean;
@@ -47,7 +51,7 @@ export interface AppState {
 }
 
 export type Article = { id: string; title: string } & Pick<AppState,
-  'assets' | 'content' | 'inputFormat' | 'platform' | 'wechatMath' | 'zhihuMath' | 'zhihuPaste'
+  'numbering' | 'assets' | 'content' | 'inputFormat' | 'platform' | 'wechatMath' | 'zhihuMath' | 'zhihuPaste'
   | 'wechatLinkFootnotes' | 'zhihuDemoteH1' | 'themeName'>;
 
 const LS_KEY = 'md2publish.v1';
@@ -60,13 +64,14 @@ let lastWrite = Promise.resolve(true);
 function snapshotArticle(current: AppState): Article {
   const { activeArticleId, articleTitle, content, inputFormat, platform, wechatMath,
     zhihuMath, zhihuPaste, wechatLinkFootnotes, zhihuDemoteH1, themeName } = current;
-  return { assets: current.assets, id: activeArticleId, title: articleTitle.trim() || UNTITLED, content, inputFormat,
+  return { numbering: current.numbering, assets: current.assets, id: activeArticleId, title: articleTitle.trim() || UNTITLED, content, inputFormat,
     platform, wechatMath, zhihuMath, zhihuPaste, wechatLinkFootnotes, zhihuDemoteH1, themeName };
 }
 
-function articleState(article: Article) {
+function articleState(article: Article, customThemes = state.customThemes) {
   const { id, title, ...settings } = article;
-  return { ...settings, assets: article.assets ?? {}, activeArticleId: id, articleTitle: title };
+  const knownTheme = BUILTIN_THEMES.some(t => t.name === article.themeName) || Object.hasOwnProperty.call(customThemes, article.themeName);
+  return { ...settings, themeName: knownTheme ? article.themeName : DEFAULT_THEME_NAME, numbering: article.numbering ?? defaultNumbering(), assets: article.assets ?? {}, activeArticleId: id, articleTitle: title };
 }
 
 function loadState(read = false): AppState {
@@ -82,7 +87,7 @@ function loadState(read = false): AppState {
     livePreview: true,
     themeName: DEFAULT_THEME_NAME,
     customThemes: {},
-    macroSource: '',
+    numbering: defaultNumbering(), macroSource: '',
     fitMath: false,
     phoneWidth: false,
     syncScroll: true,
@@ -100,7 +105,7 @@ function loadState(read = false): AppState {
       restored.articles = restored.articles.map((article) => themeNames.has(article.themeName)
         ? article : { ...article, themeName: DEFAULT_THEME_NAME });
       const active = restored.articles.find((article) => article.id === restored.activeArticleId);
-      if (active) return { ...restored, ...articleState(active) };
+      if (active) return { ...restored, ...articleState(active, restored.customThemes) };
       restored.articleTitle = restored.content === SAMPLE_DOC ? '示例文章' : '原有草稿';
       restored.articles = [snapshotArticle(restored)];
       return restored;
@@ -203,7 +208,7 @@ app.innerHTML = `
     <label class="ctl" id="themeCtl">主题
       <select id="theme"></select>
     </label>
-    <button id="themeEditBtn" class="btn ghost primary-text" title="无需写 CSS，通过可视化表单自由调节排版与色彩">🎨 排版与主题</button>
+    <button id="themeEditBtn" class="btn ghost primary-text" title="无需写 CSS，通过可视化表单自由调节排版与色彩">排版与主题</button>
     <label class="ctl" id="wechatMathCtl">公式
       <select id="wechatMath">
         <option value="svg">SVG 矢量（推荐）</option>
@@ -330,8 +335,8 @@ app.innerHTML = `
   <div class="drawer-card">
     <div class="modal-head drawer-head">
       <div class="modal-tabs">
-        <button class="modal-tab active" data-modaltab="visual">🎨 直观调节</button>
-        <button class="modal-tab" data-modaltab="code">💻 专家代码 (JSON)</button>
+        <button class="modal-tab active" data-modaltab="visual">版式设计</button>
+        <button class="modal-tab" data-modaltab="code">主题 JSON</button>
       </div>
       <button class="modal-close" id="themeCloseBtn" title="关闭（未保存的修改将还原）">✕</button>
     </div>
@@ -342,13 +347,24 @@ app.innerHTML = `
         <div class="vgroup-title">主题库 <span class="vgroup-sub">点击卡片即刻预览</span></div>
         <button type="button" id="galleryToggle" class="link-btn">收起</button>
       </div>
+      <div class="gallery-filters" aria-label="主题分类">
+        <button data-category="all" aria-pressed="true">全部</button>
+        <button data-category="reading">阅读与讲义</button>
+        <button data-category="world">世界纹样</button>
+        <button data-category="art">西方奇幻</button>
+        <button data-category="custom">我的</button>
+      </div>
       <div id="themeGallery" class="theme-gallery"></div>
 
       <div class="visual-controls">
           <!-- 主题主色调 -->
           <div class="vgroup">
-            <div class="vgroup-title">主色调（自动作用于标题边条、强调字、链接、引用框）</div>
+            <div class="vgroup-title">主题色</div>
             <div class="color-palette" id="colorPalette">
+              <button type="button" class="color-dot" data-color="#315491" style="background:#315491" title="蓝墨"></button>
+              <button type="button" class="color-dot" data-color="#943d30" style="background:#943d30" title="朱红"></button>
+              <button type="button" class="color-dot" data-color="#216657" style="background:#216657" title="松绿"></button>
+              <button type="button" class="color-dot" data-color="#343434" style="background:#343434" title="墨黑"></button>
               <button type="button" class="color-dot" data-color="#ef7060" style="background:#ef7060;" title="橙心暖橙"></button>
               <button type="button" class="color-dot" data-color="#35b378" style="background:#35b378;" title="绿意森林"></button>
               <button type="button" class="color-dot" data-color="#009688" style="background:#009688;" title="兰青雅墨"></button>
@@ -372,22 +388,35 @@ app.innerHTML = `
 
           <!-- 正文排版 -->
           <div class="vgroup">
-            <div class="vgroup-title">正文版式细节</div>
+            <div class="vgroup-title">字体与段落</div>
             <div class="form-grid">
-              <label class="vlabel">字体系列
-                <select id="vFontFamily">
-                  <option value="sans">现代无衬线（黑体 / 现代优雅）</option>
-                  <option value="serif">典雅衬线（宋体 / 严肃学术论文）</option>
-                  <option value="mono">等宽代码风（极客笔记）</option>
-                </select>
-              </label>
-
+              <label class="vlabel">正文字体<select id="vFontFamily"></select></label>
+              <label class="vlabel">西文字体<select id="vWesternFont"></select></label>
+              <label class="vlabel">标题字体<select id="vHeadingFont"></select></label>
+              <label class="vlabel">引文字体<select id="vQuoteFont"></select></label>
+              <label class="vlabel">章饰<select id="vOrnament"></select></label>
+              <label class="vlabel">正文颜色<input id="vTextColor" type="color"></label>
+            </div>
+            <div id="typeSpecimen">
+              <div>第一节　数列的极限</div>
+              <p>从 Cauchy 数列到 Banach 空间，1821 年。</p>
+              <blockquote>“任意小”究竟是什么意思？</blockquote>
+            </div>
+            <small class="font-note">西文字体用于英文与数字，公式和代码独立排版。缺少所选字体时使用设备上的备用字体。</small>
+            <div class="form-grid">
+              <label class="vlabel">字距 <output id="spacingValue"></output>
+                <input id="vSpacing" type="range" min="0" max="2" step="0.1"></label>
+              <label class="vlabel">段距 <output id="gapValue"></output>
+                <input id="vGap" type="range" min="0" max="2" step="0.05"></label>
+            </div>
+            <div class="form-grid type-buttons">
               <label class="vlabel">正文字号
                 <div class="btn-group" id="vFontSizeGroup">
                   <button type="button" class="opt-btn" data-val="14">14px 紧凑</button>
                   <button type="button" class="opt-btn active" data-val="15">15px 标准</button>
                   <button type="button" class="opt-btn" data-val="16">16px 舒适</button>
                   <button type="button" class="opt-btn" data-val="17">17px 大字</button>
+                  <button type="button" class="opt-btn" data-val="18">18px</button>
                 </div>
               </label>
 
@@ -418,9 +447,22 @@ app.innerHTML = `
 
           <!-- 标题与重点强调 -->
           <div class="vgroup">
-            <div class="vgroup-title">二级标题 (H2) 样式</div>
+            <div class="vgroup-title">章节与定理</div>
+            <label class="vlabel">定义、定理与例题
+              <select id="vCardStyle">
+                <option value="grid">方格底纹 · 按类型分色</option>
+                <option value="plain">书页 · 无边框</option>
+                <option value="rule">旁线 · 单色</option>
+                <option value="tint">浅底 · 单色</option>
+                <option value="classic">原版彩色标签</option>
+              </select>
+            </label>
+            <label class="switch-row"><input id="vChapterRule" type="checkbox">一级标题下加细线</label>
+            <div class="vgroup-title">二级标题</div>
             <div class="btn-group h2-styles" id="vH2Group">
-              <button type="button" class="opt-btn active" data-val="solid-pill">■ 橙心实色徽章</button>
+              <button type="button" class="opt-btn active" data-val="plain">素标题</button>
+              <button type="button" class="opt-btn" data-val="hairline">通栏细线</button>
+              <button type="button" class="opt-btn" data-val="solid-pill">实色徽章</button>
               <button type="button" class="opt-btn" data-val="border-left">▌ 左侧竖彩条</button>
               <button type="button" class="opt-btn" data-val="border-bottom">─ 底部强调线</button>
               <button type="button" class="opt-btn" data-val="pill">⬭ 胶囊圆角浅徽章</button>
@@ -508,9 +550,9 @@ app.innerHTML = `
 
     <div id="drawerFooter" class="drawer-footer">
       <div class="footer-row">
-        <input id="vThemeSaveName" type="text" placeholder="给新主题起个名字，如：我的暖橙">
+        <input id="vThemeSaveName" type="text" placeholder="自定义主题名称">
         <button id="vThemeResetBtn" class="btn ghost">还原修改</button>
-        <button id="vThemeSaveBtn" class="btn primary">💾 保存并应用</button>
+        <button id="vThemeSaveBtn" class="btn primary">保存并应用</button>
       </div>
       <div class="footer-hint" id="themeDirtyHint">未保存的修改在关闭抽屉时会自动还原</div>
     </div>
@@ -549,6 +591,19 @@ ${projectMarkup}
     <form method="dialog"><button class="modal-close" aria-label="关闭数学设置">✕</button></form>
   </div>
   <div class="modal-body">
+    <label class="vlabel"><strong>定理环境编号 · 当前文章</strong>
+      <select id="counterMode">
+        <option value="shared">全部共用计数器</option>
+        <option value="separate">每种环境分别计数</option>
+        <option value="groups">自定义分组</option>
+        <option value="source">沿用 LaTeX 原稿声明</option>
+      </select>
+    </label>
+    <div id="counterOptions" hidden>
+      <p>每行一组，环境名用空格或逗号分隔。未列出的环境分别计数。</p>
+      <textarea id="counterGroups" rows="3" spellcheck="false" aria-label="计数器分组"></textarea>
+    </div>
+    <p>仅用于 LaTeX 定理类环境。证明和无编号环境不占号，交叉引用同步更新。</p>
     <label for="macroSource"><strong>个人宏库</strong> · 所有文章共用</label>
     <p>支持 newcommand、renewcommand、DeclareMathOperator 和 def。文章中的同名定义优先。</p>
     <textarea id="macroSource" spellcheck="false" rows="8"></textarea>
@@ -992,7 +1047,7 @@ async function runConvert() {
   runningRevision = revision;
   try {
     const result = await convert(state.content, {
-      assets: state.assets, macroSource: state.macroSource, fitMath: state.fitMath,
+      numbering: state.numbering, assets: state.assets, macroSource: state.macroSource, fitMath: state.fitMath,
       inputFormat: state.inputFormat,
       platform: state.platform,
       theme: currentTheme(),
@@ -1269,7 +1324,7 @@ function newArticleId() {
 
 function createArticle(title = UNTITLED, content = '', inputFormat: InputFormat = 'markdown'): Article {
   const id = newArticleId();
-  return { ...snapshotArticle(state), assets: {}, id, title, content, inputFormat };
+  return { ...snapshotArticle(state), numbering: defaultNumbering(), assets: {}, id, title, content, inputFormat };
 }
 
 function addArticle(article: Article) {
@@ -1324,6 +1379,10 @@ function renderArticleList() {
 }
 
 const mathDialog = $<HTMLDialogElement>('#mathDialog');
+const counterMode = $<HTMLSelectElement>('#counterMode');
+const groupInput = $<HTMLTextAreaElement>('#counterGroups');
+function showCounterOptions() { $('#counterOptions').hidden = counterMode.value !== 'groups'; }
+counterMode.onchange = showCounterOptions;
 const macroSource = $<HTMLTextAreaElement>('#macroSource');
 const fitMath = $<HTMLInputElement>('#fitMath');
 const exampleMacros = String.raw`\newcommand{\RR}{\mathbb{R}}
@@ -1331,6 +1390,9 @@ const exampleMacros = String.raw`\newcommand{\RR}{\mathbb{R}}
 \DeclareMathOperator{\rankOf}{rank}`;
 macroSource.placeholder = exampleMacros;
 $('#mathBtn').onclick = () => {
+  counterMode.value = state.numbering.mode;
+  groupInput.value = state.numbering.groups;
+  showCounterOptions();
   macroSource.value = state.macroSource;
   fitMath.checked = state.fitMath;
   $('#mathStatus').textContent = '';
@@ -1343,10 +1405,13 @@ $('#macroExample').onclick = () => {
 $('#saveMath').onclick = async () => {
   const source = macroSource.value.trim();
   try {
+    const numbering: Numbering = { mode: counterMode.value as Numbering['mode'], groups: groupInput.value.trim() };
+    counterGroups(numbering);
     const macros = personalMacros(source);
     if (macros.length) renderTexToSvg('x', false, macros.map(m => m.def).join('\n'));
-    const previous = { macroSource: state.macroSource, fitMath: state.fitMath };
-    if (!persistState({ ...state, articles: articlesWithCurrent(), macroSource: source, fitMath: fitMath.checked }) || !await lastWrite) {
+    const previous = { numbering: state.numbering, articles: state.articles, macroSource: state.macroSource, fitMath: state.fitMath };
+    const articles = articlesWithCurrent().map(a => a.id === state.activeArticleId ? { ...a, numbering } : a);
+    if (!persistState({ ...state, articles, numbering, macroSource: source, fitMath: fitMath.checked }) || !await lastWrite) {
       Object.assign(state, previous);
       $('#mathStatus').textContent = storageError;
       return;
@@ -1882,8 +1947,9 @@ let themeDirty = false;
 function fillThemeSelect(sel: HTMLSelectElement) {
   sel.innerHTML = '';
   const groups: Array<[string, Theme[]]> = [
-    ['mdnice 官方主题', BUILTIN_THEMES.filter((t) => t.category === 'mdnice')],
-    ['奇幻主题', BUILTIN_THEMES.filter((t) => t.category === 'fantasy')],
+    ['阅读与讲义', BUILTIN_THEMES.filter(t => t.category === 'reading')],
+    ['世界纹样', BUILTIN_THEMES.filter(t => t.category === 'world')],
+    ['西方奇幻', BUILTIN_THEMES.filter(t => t.category === 'art')],
     ['我的自定义主题', Object.values(state.customThemes)],
   ];
   for (const [label, items] of groups) {
@@ -1914,6 +1980,46 @@ for (const tabBtn of app.querySelectorAll<HTMLButtonElement>('.modal-tab')) {
   });
 }
 
+for (const id of ['vFontFamily', 'vHeadingFont', 'vQuoteFont']) {
+  const select = $<HTMLSelectElement>('#' + id);
+  if (id !== 'vFontFamily') select.add(new Option('跟随正文', 'inherit'));
+  for (const [value, [label, family]] of Object.entries(fonts)) {
+    const option = new Option(label, value);
+    option.style.fontFamily = family;
+    select.add(option);
+  }
+}
+const westernSelect = $<HTMLSelectElement>('#vWesternFont');
+for (const [value, name] of Object.entries(westernFonts)) {
+  const option = new Option(name, value);
+  option.style.fontFamily = fontStack('kai', value as WesternFont);
+  westernSelect.add(option);
+}
+westernSelect.onchange = () => {
+  curVisualConfig.westernFont = westernSelect.value as WesternFont;
+  applyVisualChange();
+};
+const artSelect = $<HTMLSelectElement>('#vOrnament');
+for (const [value, name] of Object.entries(ornaments)) artSelect.add(new Option(name, value));
+artSelect.onchange = () => {
+  curVisualConfig.ornament = artSelect.value as Ornament;
+  applyVisualChange();
+};
+function showSpecimen(cfg: ThemeVisualConfig) {
+  const specimen = $('#typeSpecimen');
+  specimen.style.fontFamily = fontStack(cfg.fontFamily, cfg.westernFont);
+  specimen.style.fontSize = cfg.fontSize + 'px';
+  specimen.style.color = cfg.textColor;
+  specimen.style.lineHeight = String(cfg.lineHeight);
+  specimen.style.letterSpacing = (cfg.letterSpacing ?? .4) + 'px';
+  $('#typeSpecimen div').style.fontFamily = fontStack(cfg.headingFont, cfg.westernFont);
+  $('#typeSpecimen blockquote').style.fontFamily = fontStack(cfg.quoteFont, cfg.westernFont);
+  $('#typeSpecimen blockquote').style.borderColor = cfg.primaryColor;
+  $('#typeSpecimen p').style.margin = (cfg.paragraphGap ?? 1.25) + 'em 0';
+  $('#spacingValue').textContent = specimen.style.letterSpacing;
+  $('#gapValue').textContent = (cfg.paragraphGap ?? 1.25) + ' em';
+}
+
 function syncVisualUIFromConfig(cfg: ThemeVisualConfig) {
   curVisualConfig = { ...cfg };
   $<HTMLInputElement>('#vPrimaryColor').value = cfg.primaryColor;
@@ -1924,7 +2030,17 @@ function syncVisualUIFromConfig(cfg: ThemeVisualConfig) {
     dot.classList.toggle('active', dot.dataset.color?.toLowerCase() === cfg.primaryColor.toLowerCase());
   }
 
+  westernSelect.value = cfg.westernFont ?? 'auto';
+  artSelect.value = cfg.ornament ?? 'none';
   $<HTMLSelectElement>('#vFontFamily').value = cfg.fontFamily;
+  $<HTMLSelectElement>('#vHeadingFont').value = cfg.headingFont ?? 'inherit';
+  $<HTMLSelectElement>('#vQuoteFont').value = cfg.quoteFont ?? 'inherit';
+  $<HTMLSelectElement>('#vCardStyle').value = cfg.cardStyle ?? 'classic';
+  $<HTMLInputElement>('#vChapterRule').checked = !!cfg.chapterRule;
+  $<HTMLInputElement>('#vTextColor').value = cfg.textColor;
+  $<HTMLInputElement>('#vSpacing').value = String(cfg.letterSpacing ?? .4);
+  $<HTMLInputElement>('#vGap').value = String(cfg.paragraphGap ?? 1.25);
+  showSpecimen(cfg);
 
   for (const b of app.querySelectorAll<HTMLButtonElement>('#vFontSizeGroup .opt-btn')) {
     b.classList.toggle('active', parseInt(b.dataset.val!, 10) === cfg.fontSize);
@@ -1961,7 +2077,26 @@ function updateGalleryActive() {
   }
 }
 
-const GALLERY_SAMPLE = `<h2>标题排版</h2><p>正文示例，<strong>重点强调</strong>与<a>链接</a>。</p><blockquote><p>引用一句名言。</p></blockquote><pre><code>const x = 1;</code></pre><table><thead><tr><th>列</th><th>值</th></tr></thead><tbody><tr><td>甲</td><td>1</td></tr></tbody></table>`;
+const GALLERY_SAMPLE = '<h2>1.1 连续映射</h2><p>先从实数轴上的开区间说起。</p><blockquote data-latex-theorem="definition"><p><strong>定义 1.1</strong></p><p>每个开集的原像都是开集。</p></blockquote>';
+function filterGallery(category: string) {
+  for (const b of app.querySelectorAll<HTMLButtonElement>('[data-category]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.category === category));
+  }
+  let visible = 0;
+  for (const card of galleryBox.querySelectorAll<HTMLElement>('.gallery-card')) {
+    card.hidden = category !== 'all' && card.dataset.group !== category;
+    if (!card.hidden) visible++;
+  }
+  galleryBox.classList.toggle('empty', !visible);
+  galleryBox.scrollTop = 0;
+}
+for (const button of app.querySelectorAll<HTMLButtonElement>('[data-category]')) {
+  button.onclick = () => {
+    galleryBox.classList.remove('collapsed');
+    $('#galleryToggle').textContent = '收起';
+    filterGallery(button.dataset.category!);
+  };
+}
 
 function buildGallery() {
   galleryBox.innerHTML = '';
@@ -1970,14 +2105,17 @@ function buildGallery() {
     card.type = 'button';
     card.className = 'gallery-card';
     card.dataset.theme = t.name;
+    card.dataset.group = t.builtin ? t.category : 'custom';
     const thumb = document.createElement('div');
     thumb.className = 'gallery-thumb';
     const inner = document.createElement('div');
     inner.className = 'gallery-thumb-inner';
     inner.setAttribute('style', t.styles['root'] || '');
     const tpl = document.createElement('template');
-    tpl.innerHTML = GALLERY_SAMPLE;
+    tpl.innerHTML = t.visualConfig?.ornament && t.visualConfig.ornament !== 'none'
+      ? '<h1>第一章　完备性</h1><p>从 Cauchy 数列到 Banach 空间。</p>' : GALLERY_SAMPLE;
     applyThemeStyles(tpl.content, t);
+    styleTheoremCards(tpl.content, t);
     inner.append(...Array.from(tpl.content.childNodes));
     thumb.appendChild(inner);
     const name = document.createElement('div');
@@ -1991,7 +2129,9 @@ function buildGallery() {
 
 /** 用户在可视化界面改动任意一项时调用：更新 override 并即刻重绘 */
 function applyVisualChange() {
-  const theme = buildThemeFromVisualConfig('临时自定义', curVisualConfig);
+  showSpecimen(curVisualConfig);
+  const base = allThemes().find(t => t.name === drawerSelectedName) ?? currentTheme();
+  const theme = customizeTheme(base, curVisualConfig);
   activeThemeOverride = theme;
   themeJson.value = JSON.stringify(theme, null, 2);
   markDirty(true);
@@ -2008,6 +2148,7 @@ function openThemeModal() {
   themeBaseSel.value = state.themeName;
   themeJson.value = JSON.stringify(currentTheme(), null, 2);
   buildGallery();
+  filterGallery('all');
   markDirty(false);
   themeModal.classList.remove('hidden');
 }
@@ -2077,6 +2218,31 @@ $<HTMLSelectElement>('#vFontFamily').addEventListener('change', (e) => {
   applyVisualChange();
 });
 
+for (const [id, key] of [['vHeadingFont','headingFont'], ['vQuoteFont','quoteFont']] as const) {
+  $<HTMLSelectElement>('#' + id).onchange = e => {
+    curVisualConfig[key] = (e.target as HTMLSelectElement).value as TextFace;
+    applyVisualChange();
+  };
+}
+$<HTMLSelectElement>('#vCardStyle').onchange = e => {
+  curVisualConfig.cardStyle = (e.target as HTMLSelectElement).value as CardStyle;
+  applyVisualChange();
+};
+$<HTMLInputElement>('#vChapterRule').onchange = e => {
+  curVisualConfig.chapterRule = (e.target as HTMLInputElement).checked;
+  applyVisualChange();
+};
+$<HTMLInputElement>('#vTextColor').oninput = e => {
+  curVisualConfig.textColor = (e.target as HTMLInputElement).value;
+  applyVisualChange();
+};
+for (const [id, key] of [['vSpacing','letterSpacing'], ['vGap','paragraphGap']] as const) {
+  $<HTMLInputElement>('#' + id).oninput = e => {
+    curVisualConfig[key] = (e.target as HTMLInputElement).valueAsNumber;
+    applyVisualChange();
+  };
+}
+
 // 字号按钮组
 $('#vFontSizeGroup').addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.opt-btn');
@@ -2137,10 +2303,18 @@ $('#vThemeSaveBtn').addEventListener('click', () => {
   const nameInput = $<HTMLInputElement>('#vThemeSaveName');
   const previewed = currentTheme();
   const requestedName = nameInput.value.trim();
+  if (requestedName && BUILTIN_THEMES.some(t => t.name === requestedName)) {
+    flash($('#vThemeSaveBtn'), '请换一个名称');
+    return;
+  }
   if (!requestedName && allThemes().includes(previewed)) {
     state.themeName = previewed.name;
   } else {
-    const name = requestedName || '我的主题 ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    let name = requestedName;
+    if (!name) {
+      let number = 1;
+      do { name = drawerSelectedName + ' · 副本 ' + number++; } while (name in state.customThemes);
+    }
     state.customThemes[name] = { name, styles: previewed.styles, hljs: previewed.hljs, visualConfig: previewed.visualConfig };
     state.themeName = name;
   }

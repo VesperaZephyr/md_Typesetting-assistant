@@ -1,5 +1,5 @@
 import { cleanPath } from './project';
-import { personalMacros } from './latex';
+import { counterGroups, defaultNumbering, personalMacros } from './latex';
 import type { AppState, Article } from '../main';
 import { BUILTIN_THEMES, DEFAULT_THEME_NAME, validateTheme, type Theme } from './themes';
 
@@ -132,11 +132,14 @@ export function readBackup(raw: string, existing: Record<string, Theme>, newId: 
     if (!version) ids.set(a.id, newId());
     const { title, content, inputFormat, platform, wechatMath, zhihuMath, zhihuPaste,
       wechatLinkFootnotes, zhihuDemoteH1 } = a;
+    const numbering = a.numbering ?? defaultNumbering();
+    if (!['shared','separate','groups','source'].includes(numbering.mode) || typeof numbering.groups !== 'string') invalid();
+    counterGroups(numbering);
     const assets = a.assets ?? {};
     if (typeof assets !== 'object' || Array.isArray(assets) || Object.entries(assets).some(([name, src]) =>
       cleanPath(name) !== name || /[:\x00-\x1f]/.test(name) || !/\.(png|jpe?g|gif|webp)$/i.test(name) || typeof src !== 'string' ||
       !/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/i.test(src))) invalid();
-    return { assets, id: ids.get(a.id)!, title, content, inputFormat, platform, wechatMath, zhihuMath,
+    return { numbering, assets, id: ids.get(a.id)!, title, content, inputFormat, platform, wechatMath, zhihuMath,
       zhihuPaste, wechatLinkFootnotes, zhihuDemoteH1, themeName: names.get(a.themeName) ?? DEFAULT_THEME_NAME };
   }
   const articles: Article[] = data.articles.map((a: Article) => parse(a, false));

@@ -2,12 +2,10 @@
  * 主题系统：每个主题 = 「选择器 → 内联 CSS」映射 + 代码高亮配色。
  * 全部落到 style 属性上，公众号编辑器只认内联样式。
  *
- * 内置 mdnice 主题和奇幻主题，支持可视化调节与 JSON 编辑。
+ * 阅读与艺术主题，支持可视化调节与 JSON 编辑。
  */
-import fantasyElf from './theme-presets/fantasy-1-elf.json';
-import fantasyScroll from './theme-presets/fantasy-2-scroll.json';
-import fantasyAcademy from './theme-presets/fantasy-3-academy.json';
-import fantasyNight from './theme-presets/fantasy-4-night.json';
+import { ornament, type Ornament } from './ornaments';
+import { fontStack, inferFace, type CardStyle, type TextFace, type FontFamilyType, type WesternFont } from './typography';
 
 export interface Theme {
   name: string;
@@ -17,13 +15,13 @@ export interface Theme {
   hljs: Record<string, string>;
   builtin?: boolean;
   /** 内置主题分组 */
-  category?: 'mdnice' | 'fantasy';
+  category?: 'reading' | 'art' | 'world';
   /** 如果由可视化配置生成，保存其配置快照便于二次可视化调节 */
   visualConfig?: ThemeVisualConfig;
 }
 
-export type FontFamilyType = 'sans' | 'serif' | 'mono';
-export type H2StyleType = 'border-left' | 'border-bottom' | 'pill' | 'solid-pill' | 'bracket' | 'center' | 'badge';
+export type { FontFamilyType } from './typography';
+export type H2StyleType = 'plain' | 'hairline' | 'border-left' | 'border-bottom' | 'pill' | 'solid-pill' | 'bracket' | 'center' | 'badge';
 export type BlockquoteStyleType = 'bar' | 'card' | 'double-border' | 'minimal';
 export type TableStyleType = 'striped' | 'academic' | 'bordered';
 export type StrongStyleType = 'color' | 'black' | 'marker';
@@ -33,6 +31,14 @@ export interface ThemeVisualConfig {
   primaryColor: string;
   textColor: string;
   fontFamily: FontFamilyType;
+  westernFont?: WesternFont;
+  ornament?: Ornament;
+  headingFont?: TextFace;
+  quoteFont?: TextFace;
+  cardStyle?: CardStyle;
+  paragraphGap?: number;
+  letterSpacing?: number;
+  chapterRule?: boolean;
   fontSize: number;          // 14 | 15 | 16 | 17
   lineHeight: number;        // 1.6 | 1.8 | 1.9 | 2.0 | 2.2
   justify: boolean;          // 两端对齐 text-align: justify
@@ -44,7 +50,7 @@ export interface ThemeVisualConfig {
   codeTheme: CodeThemeType;
 }
 
-export const DEFAULT_THEME_NAME = '橙心 · 暖橙徽章 (mdnice官方)';
+export const DEFAULT_THEME_NAME = '方格讲义';
 
 /* ------------------------------------------------------------------ */
 /* 代码高亮配色方案                                                    */
@@ -146,17 +152,14 @@ export function buildThemeFromVisualConfig(name: string, config: ThemeVisualConf
   const pMedium = hexToRgba(p, 0.16);
   const pBorder = hexToRgba(p, 0.28);
 
-  let fontCss = 'Optima-Regular, Optima, PingFangSC-light, PingFang TC, "PingFang SC", Cambria, Cochin, Georgia, Times, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif';
-  if (config.fontFamily === 'serif') {
-    fontCss = 'Georgia, "Nimbus Roman No9 L", "Songti SC", SimSun, "Times New Roman", serif';
-  } else if (config.fontFamily === 'mono') {
-    fontCss = 'Consolas, "JetBrains Mono", Menlo, "Courier New", monospace';
-  }
-
+  const fontCss = fontStack(config.fontFamily, config.westernFont);
   // H2 样式构造
   let h2Css = `margin:1.8em 0 1em;font-size:${config.fontSize + 4}px;font-weight:bold;line-height:1.4;`;
-  if (config.h2Style === 'solid-pill') {
-    // mdnice 橙心风格：实心色块徽章，白字
+  if (config.h2Style === 'plain' || config.h2Style === 'hairline') {
+    h2Css = 'margin:2em 0 .85em;font-size:' + (config.fontSize + 2) + 'px;color:' + tc + ';line-height:1.55;font-weight:700;';
+    if (config.h2Style === 'hairline') h2Css += 'padding-bottom:.35em;border-bottom:1px solid ' + pBorder + ';';
+  } else if (config.h2Style === 'solid-pill') {
+    // 实心色块徽章，白字
     h2Css += `background:${p};color:#ffffff;padding:4px 14px;border-radius:4px;display:inline-block;letter-spacing:0.5px;`;
   } else if (config.h2Style === 'pill') {
     // 浅底胶囊徽章
@@ -246,8 +249,8 @@ export function buildThemeFromVisualConfig(name: string, config: ThemeVisualConf
   const justifyCss = config.justify ? 'text-align:justify;text-justify:inter-ideograph;' : '';
 
   const styles: Record<string, string> = {
-    root: `font-size:${config.fontSize}px;color:${tc};line-height:${config.lineHeight};font-family:${fontCss};word-break:break-word;letter-spacing:0.4px;${justifyCss}`,
-    p: `margin:1.25em 0;line-height:${config.lineHeight};${config.indent ? 'text-indent:2em;' : ''}`,
+    root: `font-size:${config.fontSize}px;color:${tc};line-height:${config.lineHeight};font-family:${fontCss};word-break:break-word;letter-spacing:${config.letterSpacing ?? 0.4}px;${justifyCss}`,
+    p: `margin:${config.paragraphGap ?? 1.25}em 0;line-height:${config.lineHeight};${config.indent ? 'text-indent:2em;' : ''}`,
     h1: `margin:1.8em 0 1em;font-size:${config.fontSize + 7}px;font-weight:bold;text-align:center;color:${tc};letter-spacing:0.5px;line-height:1.3;`,
     h2: h2Css,
     h3: `margin:1.4em 0 0.8em;font-size:${config.fontSize + 2}px;font-weight:bold;color:${p};`,
@@ -275,6 +278,45 @@ export function buildThemeFromVisualConfig(name: string, config: ThemeVisualConf
     sup: `font-size:75%;`,
   };
 
+  for (const tag of ['h1','h2','h3','h4','h5','h6']) {
+    if (config.headingFont && config.headingFont !== 'inherit') styles[tag] += 'font-family:' + fontStack(config.headingFont, config.westernFont) + ';';
+  }
+  if (config.chapterRule) styles.h1 += 'padding-bottom:.55em;border-bottom:1px solid ' + pBorder + ';';
+  if (config.quoteFont && config.quoteFont !== 'inherit') styles.blockquote += 'font-family:' + fontStack(config.quoteFont, config.westernFont) + ';';
+  if (config.cardStyle && config.cardStyle !== 'classic') {
+    styles.root += 'line-break:strict;text-wrap:pretty;';
+    styles['li p'] = 'text-indent:0;margin:.4em 0;';
+  }
+  if (config.ornament && config.ornament !== 'none') {
+    const paper = { grove:'#fcfcf6', orbit:'#f9fafe', rose:'#fffaf3', compass:'#f7fbfa',
+      peaks:'#faf9f3', waves:'#f6f9fc', mosaic:'#fffdf7', textile:'#fff9ef' }[config.ornament];
+    const gold = config.ornament === 'orbit' ? '#8e94b3' : '#ad8850';
+    styles.root += 'background-color:' + paper + ';padding:1px 4% 1em;';
+    styles.h1 += 'color:' + p + ';letter-spacing:.09em;margin-top:1.25em;margin-bottom:.35em;';
+    styles.h2 += 'color:' + p + ';letter-spacing:.035em;';
+    styles.hr = 'margin:2em 16%;border:0;border-top:1px solid ' + gold + ';';
+    if (config.ornament === 'peaks') {
+      styles.h1 += 'letter-spacing:.22em;';
+      styles.h2 += 'border-right:3px solid #b14e37;padding-right:.65em;text-align:right;';
+      styles.blockquote += 'color:#52645d;';
+    }
+    if (config.ornament === 'waves') {
+      styles.h2 += 'border-bottom:3px double ' + pBorder + ';';
+      styles.blockquote += 'border-left:2px solid #b95132;padding-left:1em;';
+    }
+    if (config.ornament === 'mosaic') {
+      styles.root += 'border:1px solid #d5b576;outline:1px solid ' + pBorder + ';outline-offset:-5px;';
+      styles.h2 += 'letter-spacing:.12em;';
+    }
+    if (config.ornament === 'textile') {
+      styles.h1 += 'text-align:left;letter-spacing:.02em;';
+      styles.h2 += 'border-left:6px solid #c88b36;padding-left:.6em;';
+      styles.blockquote += 'border-top:1px solid #ceae82;padding-top:.75em;';
+    }
+    if (config.ornament === 'rose') styles.root += 'border-top:4px double ' + gold + ';border-bottom:4px double ' + gold + ';';
+    if (config.ornament === 'compass') styles.h2 += 'padding-left:.65em;border-left:4px double ' + gold + ';';
+    if (config.ornament === 'grove') styles.blockquote += 'border-left:1px solid ' + gold + ';';
+  }
   return {
     name,
     styles,
@@ -286,7 +328,14 @@ export function buildThemeFromVisualConfig(name: string, config: ThemeVisualConf
 /** 从主题反推或智能提取 VisualConfig，如果找不到则用缺省值 */
 export function extractVisualConfig(theme: Theme): ThemeVisualConfig {
   if (theme.visualConfig) {
-    return { ...theme.visualConfig };
+    const cfg = { ...theme.visualConfig };
+    const root = theme.styles.root || '';
+    const gap = /(?:^|;)\s*margin:\s*([\d.]+)em/.exec(theme.styles.p || '');
+    const spacing = /letter-spacing:\s*([\d.]+)px/.exec(root);
+    if (spacing) cfg.letterSpacing ??= Number(spacing[1]);
+    if (gap) cfg.paragraphGap ??= Number(gap[1]);
+    if (theme.styles.h2?.includes('font-family:')) cfg.headingFont ??= inferFace(theme.styles.h2);
+    return cfg;
   }
   const root = theme.styles['root'] || '';
   const h2 = theme.styles['h2'] || '';
@@ -306,10 +355,7 @@ export function extractVisualConfig(theme: Theme): ThemeVisualConfig {
   const textM = /color:\s*(#[0-9a-fA-F]{3,8})/.exec(root);
   const textColor = textM ? textM[1]! : '#222222';
 
-  let fontFamily: FontFamilyType = 'sans';
-  if (/serif|Songti|SimSun|Times/i.test(root)) fontFamily = 'serif';
-  else if (/mono|Consolas|Courier/i.test(root)) fontFamily = 'mono';
-
+  const fontFamily = inferFace(root);
   const sizeM = /font-size:\s*(\d+)px/.exec(root);
   const fontSize = sizeM ? parseInt(sizeM[1]!, 10) : 15;
 
@@ -367,257 +413,93 @@ export function extractVisualConfig(theme: Theme): ThemeVisualConfig {
 /* 内置主题                                                           */
 /* ------------------------------------------------------------------ */
 
-const MDNICE_THEMES: Theme[] = [
-  // 1. 橙心 · 暖橙徽章 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('橙心 · 暖橙徽章 (mdnice官方)', {
-    primaryColor: '#ef7060',
-    textColor: '#222222',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'solid-pill',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 2. 绿意 · 清新森林 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('绿意 · 清新森林 (mdnice官方)', {
-    primaryColor: '#35b378',
-    textColor: '#2b2b2b',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'pill',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 3. 兰青 · 墨竹雅韵 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('兰青 · 墨竹雅韵 (mdnice官方)', {
-    primaryColor: '#009688',
-    textColor: '#2a2a2a',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'border-bottom',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 4. 姹紫 · 优雅高贵 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('姹紫 · 优雅高贵 (mdnice官方)', {
-    primaryColor: '#773098',
-    textColor: '#2c2c2c',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'border-left',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 5. 红绯 · 典雅绛红 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('红绯 · 典雅绛红 (mdnice官方)', {
-    primaryColor: '#d84c37',
-    textColor: '#222222',
-    fontFamily: 'serif',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'border-bottom',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 6. 蓝莹 · 极简天蓝 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('蓝莹 · 极简天蓝 (mdnice官方)', {
-    primaryColor: '#2980b9',
-    textColor: '#2c3e50',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'border-left',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 7. 山吹 · 明快金黄 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('山吹 · 明快金黄 (mdnice官方)', {
-    primaryColor: '#e29c45',
-    textColor: '#333333',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'badge',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 8. 全栈蓝 · 极客现代 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('全栈蓝 · 极客现代 (mdnice官方)', {
-    primaryColor: '#40b8fa',
-    textColor: '#222222',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'solid-pill',
-    quoteStyle: 'card',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 9. 极客黑 · 质感暗夜 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('极客黑 · 质感暗夜 (mdnice官方)', {
-    primaryColor: '#212122',
-    textColor: '#24292e',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'solid-pill',
-    quoteStyle: 'minimal',
-    tableStyle: 'academic',
-    strongStyle: 'black',
-    codeTheme: 'one-dark',
-  }),
-
-  // 10. 蔷薇紫 · 浪漫雅致 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('蔷薇紫 · 浪漫雅致 (mdnice官方)', {
-    primaryColor: '#9c27b0',
-    textColor: '#333333',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'pill',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 11. 嫩青 · 润泽护眼 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('嫩青 · 润泽护眼 (mdnice官方)', {
-    primaryColor: '#52b788',
-    textColor: '#2d3748',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'pill',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 12. 前端之巅 · 经典技术 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('前端之巅 · 经典技术 (mdnice官方)', {
-    primaryColor: '#3c70c6',
-    textColor: '#24292f',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'border-left',
-    quoteStyle: 'card',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 13. 重影 · 现代谍影 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('重影 · 现代谍影 (mdnice官方)', {
-    primaryColor: '#3e3e3e',
-    textColor: '#222222',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'badge',
-    quoteStyle: 'card',
-    tableStyle: 'bordered',
-    strongStyle: 'marker',
-    codeTheme: 'github-light',
-  }),
-
-  // 14. 雁栖湖 · 青春学术 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('雁栖湖 · 青春学术 (mdnice官方)', {
-    primaryColor: '#2584b5',
-    textColor: '#2c3e50',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'border-bottom',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'color',
-    codeTheme: 'one-dark',
-  }),
-
-  // 15. 柠檬黄 · 活力维他命 (mdnice 官方代表作)
-  buildThemeFromVisualConfig('柠檬黄 · 活力维他命 (mdnice官方)', {
-    primaryColor: '#e78e34',
-    textColor: '#333333',
-    fontFamily: 'sans',
-    fontSize: 15,
-    lineHeight: 1.8,
-    justify: true,
-    indent: false,
-    h2Style: 'badge',
-    quoteStyle: 'bar',
-    tableStyle: 'striped',
-    strongStyle: 'marker',
-    codeTheme: 'monokai',
-  }),
-
+const readingBase: ThemeVisualConfig = {
+  primaryColor: '#315491', textColor: '#20232a', fontFamily: 'song', headingFont: 'song', quoteFont: 'kai',
+  fontSize: 16, lineHeight: 1.9, letterSpacing: 0, paragraphGap: .95, justify: true, indent: false,
+  h2Style: 'plain', chapterRule: true, quoteStyle: 'minimal', cardStyle: 'grid',
+  strongStyle: 'black', tableStyle: 'academic', codeTheme: 'github-light',
+};
+const readingThemes: [string, Partial<ThemeVisualConfig>][] = [
+  ['方格讲义', {}],
+  ['书页', { primaryColor: '#343434', textColor: '#222222', fontFamily: 'serif', headingFont: 'hei',
+    quoteFont: 'fang', indent: true, paragraphGap: .6, chapterRule: false, cardStyle: 'plain' }],
+  ['朱笔小笺', { westernFont: 'times', primaryColor: '#943d30', textColor: '#302621', fontFamily: 'kai', headingFont: 'song',
+    quoteFont: 'fang', fontSize: 17, lineHeight: 2, paragraphGap: 1, letterSpacing: .5, h2Style: 'hairline',
+    chapterRule: false, strongStyle: 'color', cardStyle: 'rule' }],
+  ['仿宋札记', { primaryColor: '#216657', textColor: '#202d29', fontFamily: 'fang', headingFont: 'kai',
+    fontSize: 17, lineHeight: 2, paragraphGap: .8, letterSpacing: .3, h2Style: 'center', indent: true,
+    cardStyle: 'tint', strongStyle: 'color' }],
 ];
-
-const FANTASY_THEMES = [fantasyElf, fantasyScroll, fantasyAcademy, fantasyNight];
-
+const artThemes: [string, Partial<ThemeVisualConfig>][] = [
+  ['月桂手抄本', { ornament:'grove', primaryColor:'#315d46', textColor:'#25352c', fontFamily:'kai',
+    westernFont:'times', headingFont:'song', quoteFont:'fang', fontSize:17, lineHeight:2,
+    cardStyle:'rule', strongStyle:'color', chapterRule:false }],
+  ['星历表', { ornament:'orbit', primaryColor:'#344c82', textColor:'#212c48', fontFamily:'song',
+    westernFont:'cambria', headingFont:'sourceSans', h2Style:'hairline', cardStyle:'tint', chapterRule:false }],
+  ['蔷薇经卷', { ornament:'rose', primaryColor:'#812d42', textColor:'#38252a', fontFamily:'fang',
+    westernFont:'garamond', headingFont:'kai', quoteFont:'song', fontSize:17, h2Style:'center',
+    cardStyle:'plain', strongStyle:'color', chapterRule:false, indent:true }],
+  ['远洋图志', { ornament:'compass', primaryColor:'#185862', textColor:'#263c3f', fontFamily:'serif',
+    westernFont:'palatino', headingFont:'hei', quoteFont:'kai', h2Style:'plain',
+    cardStyle:'rule', chapterRule:false, paragraphGap:.8 }],
+];
+const worldThemes: [string, Partial<ThemeVisualConfig>][] = [
+  ['江山入卷', { ornament:'peaks', primaryColor:'#33554c', textColor:'#292f2a', fontFamily:'kai',
+    headingFont:'kai', quoteFont:'fang', westernFont:'times', fontSize:18, lineHeight:2, letterSpacing:.4,
+    paragraphGap:.75, indent:true, chapterRule:false, cardStyle:'plain' }],
+  ['青海波', { ornament:'waves', primaryColor:'#214e78', textColor:'#243344', fontFamily:'song',
+    headingFont:'serif', quoteFont:'kai', westernFont:'baskerville', paragraphGap:1.1,
+    chapterRule:false, h2Style:'hairline', cardStyle:'tint', strongStyle:'color' }],
+  ['非斯花砖', { ornament:'mosaic', primaryColor:'#09665f', textColor:'#302e27', fontFamily:'fang',
+    headingFont:'song', quoteFont:'kai', westernFont:'palatino', fontSize:17, lineHeight:2,
+    chapterRule:false, h2Style:'center', cardStyle:'rule', strongStyle:'color' }],
+  ['安第斯织锦', { ornament:'textile', primaryColor:'#973c27', textColor:'#34312c', fontFamily:'sourceSans',
+    headingFont:'hei', quoteFont:'song', westernFont:'georgia', paragraphGap:.85, lineHeight:1.85,
+    chapterRule:false, cardStyle:'plain', strongStyle:'color' }],
+];
 export const BUILTIN_THEMES: Theme[] = [
-  ...MDNICE_THEMES.map((theme): Theme => ({ ...theme, builtin: true, category: 'mdnice' })),
-  ...FANTASY_THEMES.map(({ name, styles, hljs, visualConfig }): Theme => ({
-    name, styles, hljs, visualConfig: visualConfig as ThemeVisualConfig, builtin: true, category: 'fantasy',
+  ...readingThemes.map(([name, options]): Theme => ({
+    ...buildThemeFromVisualConfig(name, { ...readingBase, ...options }), builtin: true, category: 'reading',
+  })),
+  ...worldThemes.map(([name, options]): Theme => ({
+    ...buildThemeFromVisualConfig(name, { ...readingBase, ...options }), builtin: true, category: 'world',
+  })),
+  ...artThemes.map(([name, options]): Theme => ({
+    ...buildThemeFromVisualConfig(name, { ...readingBase, ...options }), builtin: true, category: 'art',
   })),
 ];
+
+// Apply only changed declarations, preserving hand-written selectors and decorations.
+export function customizeTheme(base: Theme, config: ThemeVisualConfig): Theme {
+  const original = extractVisualConfig(base);
+  const before = buildThemeFromVisualConfig('', original);
+  const next = buildThemeFromVisualConfig('临时自定义', config);
+  const styles = { ...base.styles };
+  const css = () => document.createElement('span').style;
+  for (const [selector, value] of Object.entries(next.styles)) {
+    const prev = before.styles[selector];
+    if (value === prev) continue;
+    if (!prev || prev === styles[selector] ||
+        (selector === 'h2' && original.h2Style !== config.h2Style) ||
+        (selector === 'blockquote' && original.quoteStyle !== config.quoteStyle)) {
+      styles[selector] = value;
+      continue;
+    }
+    const a = css(), b = css(), merged = css();
+    a.cssText = prev;
+    b.cssText = value;
+    merged.cssText = styles[selector] ?? '';
+    for (const property of new Set([...Array.from(a), ...Array.from(b)])) {
+      if (a.getPropertyValue(property) !== b.getPropertyValue(property))
+        merged.setProperty(property, b.getPropertyValue(property));
+    }
+    styles[selector] = merged.cssText;
+  }
+  for (const key of Object.keys(before.styles)) {
+    if (!(key in next.styles) && styles[key] === before.styles[key]) delete styles[key];
+  }
+  return { ...next, styles, hljs: config.codeTheme === original.codeTheme ? base.hljs : next.hljs };
+}
 
 /** 把主题样式套到 DOM 片段上：逐选择器 querySelectorAll，后应用的选择器覆盖先应用的。 */
 export function applyThemeStyles(frag: DocumentFragment | HTMLElement, theme: Theme): string[] {
@@ -635,6 +517,16 @@ export function applyThemeStyles(frag: DocumentFragment | HTMLElement, theme: Th
     for (const el of Array.from(nodes)) {
       const prev = el.getAttribute('style') || '';
       el.setAttribute('style', (prev ? prev + ';' : '') + css);
+    }
+  }
+  const cfg = theme.visualConfig;
+  if (cfg?.ornament && cfg.ornament !== 'none') {
+    const headings = Array.from(frag.querySelectorAll<HTMLElement>('h1'));
+    const firstSection = frag.querySelector('h2');
+    if (!headings.length && firstSection) headings.push(firstSection);
+    for (const heading of headings) {
+      const art = ornament(cfg.ornament, cfg.primaryColor);
+      if (art) heading.after(art);
     }
   }
   return warnings;

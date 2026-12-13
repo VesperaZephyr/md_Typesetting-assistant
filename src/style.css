@@ -1043,9 +1043,10 @@ body.phone-width .preview-frame {
 #versionPreview span { display: block; padding: 8px; margin-top: 8px; background: #ffeded; }
 #versionPreview span + span { background: #e3f7ed; }
 
+#mathDialog .modal-body { max-height: 73vh; }
 #mathDialog { width: min(600px, calc(100% - 24px)); }
 #mathDialog p { font-size: 13px; line-height: 1.6; color: var(--muted); }
-#macroSource {
+#counterGroups, #macroSource {
   display: block; width: 100%; padding: 12px; margin: 10px 0;
   font: 14px/1.65 Consolas, monospace; border-radius: 6px;
   border: 1px solid var(--border); resize: vertical; background: #f8fafc;
@@ -1075,3 +1076,30 @@ body.phone-width .preview-frame {
 .tool-image { text-align: center; background: white; overflow: auto; max-height: 36vh; margin: 14px 0; }
 .tool-image img { max-width: 100%; vertical-align: middle; }
 #moreMenu { max-height: 55vh; overflow: auto; }
+.gallery-filters { display:flex; gap:12px; flex-wrap:wrap; margin:0 0 10px; }
+.gallery-filters button {
+  padding:4px 0; font:inherit; font-size:13px; border:0; background:none;
+  color:var(--muted); border-bottom:2px solid transparent; cursor:pointer;
+}
+.gallery-filters button[aria-pressed=true] { color:#234d89; border-color:currentColor; }
+.theme-gallery.empty::before { content:"保存自定义主题后会显示在这里"; grid-column:1/-1; padding:12px; color:var(--muted); }
+.gallery-thumb-inner > h2:first-child { margin-top:.4em !important; }
+.gallery-thumb { height:124px; }
+#typeSpecimen { padding:14px 16px; border:1px solid var(--border); border-radius:5px; }
+#typeSpecimen div { font-size:1.1em; font-weight:bold; }
+#typeSpecimen blockquote { margin:0; border-left:2px solid; padding-left: .8em; }
+.font-note { color:var(--muted); font-size:12px; line-height:1.6; }
+#vTextColor { width:100%; height:33px; padding:3px; border:1px solid var(--border); background:#fff; border-radius:5px; }
+.vlabel input[type=range] { width:100%; accent-color:#315491; margin:0; }
+.vlabel output { color:var(--muted); font-variant-numeric:tabular-nums; }
+.form-grid.type-buttons { grid-template-columns:1fr; }
+.type-buttons .btn-group { flex-wrap:wrap; }
+.type-buttons .opt-btn { padding:7px 4px; }
+@media(max-width:500px) {
+  .drawer-body { padding:12px; }
+  .drawer-footer .footer-row { flex-wrap:wrap; }
+  .drawer-footer .footer-row input { flex-basis:100%; }
+  .gallery-filters { gap:8px; }
+  .drawer-head .modal-tab { font-size:12px; padding:6px; }
+  .gallery-thumb-inner { transform:scale(.5); width:200%; }
+}

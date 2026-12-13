@@ -233,7 +233,30 @@ export function expandZhihuMacros(tex: string, macros: MathMacro[]) {
   return { tex: macros.length ? expand(tex, 0) : tex, usedArgMacros: [...unresolved] };
 }
 
-export function latexToMarkdown(src: string): LatexResult {
+export interface Numbering {
+  mode: 'shared' | 'separate' | 'groups' | 'source';
+  groups: string;
+}
+export function defaultNumbering(): Numbering {
+  return { mode: 'shared', groups: 'theorem lemma proposition corollary\ndefinition axiom' };
+}
+
+export function counterGroups(settings: Numbering) {
+  const groups = new Map<string, string>();
+  if (settings.mode !== 'groups') return groups;
+  for (const row of settings.groups.split(/\r?\n/)) {
+    const names = row.split(/[\s,，、]+/).filter(Boolean);
+    for (const name of names) {
+      if (!/^[\w@:-]+$/.test(name) || name === 'proof') throw new Error('无效的计数环境名：' + name);
+      if (groups.has(name)) throw new Error('环境重复分组：' + name);
+      groups.set(name, names[0]);
+    }
+  }
+  if (!groups.size) throw new Error('请至少填写一组环境名');
+  return groups;
+}
+
+export function latexToMarkdown(src: string, numbering = defaultNumbering()): LatexResult {
   const warnings: string[] = [];
 
   /* 1. 保护代码块，去掉 LaTeX 注释后再提取数学公式。 */
@@ -303,7 +326,7 @@ export function latexToMarkdown(src: string): LatexResult {
     '\\' + boundary + '{' + ({ enum: 'enumerate', item: 'itemize', desc: 'description' }[kind]) + '}');
   const bibliography = convertBibliography(s, warnings);
   s = bibliography.text;
-  s = resolveReferences(s, segs, theorems, equationWithin, enumerateDefaults, warnings);
+  s = resolveReferences(s, segs, theorems, equationWithin, enumerateDefaults, warnings, numbering);
   const footnotes: string[] = [];
   s = replaceCmd(s, 'footnote', (note) => {
     footnotes.push(note.trim().replace(/\n/g, '\n    '));
@@ -616,8 +639,20 @@ function collectEnumerateDefaults(source: string, defaults: Map<number, Partial<
 function resolveReferences(
   s: string, segs: MathSeg[], theorems: Map<string, Theorem>, equationWithin: string | undefined,
   enumerateDefaults: Map<number, Partial<Enumeration>>,
-  warnings: string[],
+  warnings: string[], numbering: Numbering,
 ): string {
+  const groups = counterGroups(numbering);
+  const sharedWithin = [...theorems.values()].find(t => t.counter && t.within)?.within;
+  function originalScope(name: string) {
+    const seen = new Set<string>();
+    while (!seen.has(name)) {
+      seen.add(name);
+      const decl = theorems.get(name);
+      if (!decl?.counter || decl.within || decl.counter === name) return { name, within: decl?.within };
+      name = decl.counter;
+    }
+    return { name, within: undefined };
+  }
   const refs = new Map<string, Reference>();
   const unresolved = new Set<string>();
   const labelsSeen = new Set<string>();
@@ -667,13 +702,20 @@ function resolveReferences(
       const float = /^(figure|table)\*?$/.test(env);
       let target: ReferenceTarget | undefined;
       if (theorem) {
-        const counter = theorem.counter;
-        const within = counter && counter !== env ? theorems.get(counter)?.within : theorem.within;
-        const number = counter ? nextNumber(counter, within) : '';
+        let number = '';
+        if (theorem.counter && theoremKind(env, theorem.title) !== 'proof' && !env.endsWith('*')) {
+          const scope = originalScope(env);
+          const group = groups.get(env) ?? env;
+          if (numbering.mode === 'shared') number = nextNumber('theorems/shared', sharedWithin);
+          else if (numbering.mode === 'source') number = nextNumber('theorems/' + scope.name, scope.within);
+          else number = nextNumber('theorems/' + group, originalScope(group).within);
+        }
         target = { title: theorem.title, number };
         scopes.push({ env, target, capturesLabel: true });
         const subtitle = name ? '（' + name.slice(1, -1).trim() + '）' : '';
-        return match + '\n\n**' + theorem.title + (number ? ' ' + number : '') + '**' + subtitle + '\n\n';
+        const title = theorem.title + (number ? ' ' + number : '');
+        const caption = theoremKind(env, theorem.title) === 'proof' ? title + '**' + subtitle : title + subtitle + '**';
+        return match + '\n\n**' + caption + '\n\n';
       }
       const list = /^(itemize|enumerate|description)$/.test(env);
       const depth = scopes.filter((scope) => scope.enumeration).length + 1;

@@ -7,7 +7,7 @@ import { cleanPath, type Assets } from './project';
 import { md, renderMarkdownWithSourceLines } from './markdown';
 import { layoutInlineMath, styleTheoremCards, highlightReferenceIssues, layoutProofEnds, layoutEnumerations, type EnumerationMode } from './articleLayout';
 import { displayMathPlaceholders, extractMath, restoreMath, type MathSeg } from './mathExtract';
-import { latexToMarkdown, personalMacros, expandZhihuMacros, PROOF_END_MARKUP } from './latex';
+import { type Numbering, latexToMarkdown, personalMacros, expandZhihuMacros, PROOF_END_MARKUP } from './latex';
 import { renderTexToSvg, renderTexToPng, svgExToPx, svgToPng, MathRenderError } from './mathRender';
 import { renderTikzDiagram } from './tikzRender';
 import { tidyZhihuMarkup } from './zhihuTidy';
@@ -32,6 +32,7 @@ export interface ConvertOptions {
   /** 知乎：把正文里的 h1 降级为 h2（文章标题通常填在知乎标题栏） */
   zhihuDemoteH1?: boolean;
   assets?: Assets;
+  numbering?: Numbering;
   macroSource?: string;
   fitMath?: boolean;
   isCurrent?: () => boolean;
@@ -299,7 +300,7 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
   let mathMacros: ReturnType<typeof latexToMarkdown>['macros'] = [];
 
   if (opts.inputFormat === 'latex') {
-    const r = latexToMarkdown(source);
+    const r = latexToMarkdown(source, opts.numbering);
     skeleton = r.markdown;
     segs = r.segs;
     preamble = r.preamble;
@@ -367,7 +368,7 @@ export async function convert(source: string, opts: ConvertOptions): Promise<Con
   const themeWarnings = applyThemeStyles(previewTpl.content, opts.theme);
   warnings.push(...themeWarnings);
   layoutInlineMath(previewTpl.content, segs);
-  styleTheoremCards(previewTpl.content);
+  styleTheoremCards(previewTpl.content, opts.theme);
   const wechatTpl = opts.platform === 'wechat' ? previewTpl.cloneNode(true) as HTMLTemplateElement : undefined;
   highlightReferenceIssues(previewTpl.content);
   stripClasses(previewTpl.content, { keepSourceLines: true });
