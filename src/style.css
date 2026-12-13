@@ -277,9 +277,12 @@ select:focus, input[type="text"]:focus { border-color: var(--accent); }
 .source-editor .cm-content { padding: 12px 0 35px; }
 .source-editor .cm-line { padding: 0 14px; }
 .source-editor .cm-gutters { background: #f7f9fc; color: #8795ab; border-color: #edf0f5; }
-.source-editor .cm-activeLine { background: #edf4ff; }
-.find-match { background: #ffeb91; }
-.current-match { background: #ffc460; }
+/* CodeMirror 在正文下方绘制选区，行底色和标记必须透出选区。 */
+.source-editor .cm-activeLine { background: rgb(75 139 255 / 9%); }
+.source-editor .cm-editor .cm-selectionBackground { background: #ccd9ec; }
+.source-editor .cm-editor.cm-focused .cm-scroller .cm-selectionLayer .cm-selectionBackground { background: #91c2ff; }
+.find-match { background: rgb(255 213 0 / 35%); }
+.current-match { background: rgb(255 156 0 / 45%); }
 .workspace { position: relative; grid-template-columns: repeat(2,minmax(0,1fr)); }
 .pane { min-width: 0; }
 .preview-pane .pane-head, .statusbar { flex-wrap: wrap; }
@@ -1049,7 +1052,7 @@ body.phone-width .preview-frame {
 }
 #mathStatus { color: var(--danger); margin: 10px 0; overflow-wrap: anywhere; }
 .math-fit { display: block; margin-top: 20px; }
-.math-error { text-decoration: underline wavy #ce2736; text-underline-offset: 3px; background: #ffebeb; }
+.math-error { text-decoration: underline wavy #ce2736; text-underline-offset: 3px; background: rgb(255 64 64 / 10%); }
 .cm-tooltip-autocomplete { max-width: min(460px, 80vw); }
 .cm-completionDetail { font-size: 12px; }
 
